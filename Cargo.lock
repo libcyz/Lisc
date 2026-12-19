@@ -816,6 +816,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d26c52dbd32dccf2d10cac7725f8eae5296885fb5703b261f7d0a0739ec807ab"
 
 [[package]]
+name = "lisc"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "base64 0.22.1",
+ "cbc",
+ "chrono",
+ "crossterm",
+ "hex",
+ "lofty",
+ "num-bigint",
+ "qrcode",
+ "rand 0.8.8",
+ "ratatui",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "unicode-width 0.2.0",
+]
+
+[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -903,30 +927,6 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "musicfox-rs"
-version = "0.1.0"
-dependencies = [
- "aes",
- "anyhow",
- "base64 0.22.1",
- "cbc",
- "chrono",
- "crossterm",
- "hex",
- "lofty",
- "num-bigint",
- "qrcode",
- "rand 0.8.8",
- "ratatui",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "toml",
- "unicode-width 0.2.0",
 ]
 
 [[package]]

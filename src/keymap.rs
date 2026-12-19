@@ -257,7 +257,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: CommandId::Quit,
         name: "quit",
-        doc: "退出 musicfox-rs 并关闭后台 mpv",
+        doc: "退出 Lisc 并关闭后台 mpv",
         default_keys: "C-x C-c",
     },
 ];
@@ -445,6 +445,7 @@ impl EmacsKeymap {
             ("ESC >", CommandId::EndOfBuffer),
             ("C-g", CommandId::KeyboardQuit),
             ("C-h", CommandId::ShowHelp),
+            ("C-c", CommandId::Quit),
             ("C-x C-c", CommandId::Quit),
             // Navigation
             ("C-n", CommandId::NextLine),

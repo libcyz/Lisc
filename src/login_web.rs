@@ -311,7 +311,7 @@ const LOGIN_HTML: &str = r#"<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>musicfox-rs · 网易云音乐扫码登录</title>
+<title>Lisc · 网易云音乐扫码登录</title>
 <style>
   * { box-sizing: border-box; }
   body {
@@ -346,7 +346,7 @@ const LOGIN_HTML: &str = r#"<!DOCTYPE html>
 </head>
 <body>
 <div class="card">
-  <h1>musicfox-rs 登录</h1>
+  <h1>Lisc 登录</h1>
   <p class="sub">扫码后将自动同步至 go-musicfox 共享登录态</p>
   <div id="qr" class="qr-box">加载中...</div>
   <div id="status" class="status">正在连接本地终端...</div>

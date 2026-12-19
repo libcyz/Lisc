@@ -6,23 +6,28 @@ use rand::Rng;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::avatar::{AvatarCache, KittyPlacement};
 use crate::config::{expand_tilde, AppConfig};
 use crate::keymap::{filter_commands, CommandId, CommandSpec, EmacsKeymap, KeyLookup};
-use crate::logo::{render_music_logo, LOGO_HEIGHT, LOGO_WIDTH};
 use crate::model::{
     BackendCmd, BackendEvent, PlayMode, PlaybackState, Playlist, Quality, Track, UserProfile,
 };
 use crate::stats::ListenStats;
 
-const ACCENT: Color = Color::Rgb(235, 78, 70);
-const TEXT_BRIGHT: Color = Color::Rgb(232, 235, 240);
-const TEXT_MUTED: Color = Color::Rgb(138, 144, 156);
-const TEXT_DIM: Color = Color::Rgb(86, 92, 104);
-const DIVIDER_COLOR: Color = Color::Rgb(46, 50, 58);
+// Unified Lisc Wired Console palette across Home and all sub-views
+const PURE_BLACK: Color = Color::Rgb(0, 0, 0);
+const CARD_PURPLE: Color = Color::Rgb(133, 123, 193); // #857BC1
+const PHOSPHOR_GREEN: Color = Color::Rgb(79, 209, 139); // #4FD18B
+const CONSOLE_LIGHT: Color = Color::Rgb(196, 200, 210);
+const CONSOLE_SOFT: Color = Color::Rgb(150, 154, 164);
+const CONSOLE_DIM: Color = Color::Rgb(108, 112, 122);
+const SUB_DIVIDER: Color = Color::Rgb(62, 58, 92); // muted #857BC1 hairline
+const SELECT_BG: Color = Color::Rgb(28, 25, 42); // subtle dark violet row highlight
+const ERROR_ROSE: Color = Color::Rgb(224, 96, 112);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferKind {
@@ -51,8 +56,6 @@ impl BufferKind {
         }
     }
 }
-
-const HOME_ITEMS: &[&str] = &["recent", "playlist", "help"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MinibufferMode {
@@ -89,10 +92,10 @@ pub struct App {
     pub cookie_path: PathBuf,
     pub web_login_url: Option<String>,
 
-    // Home screen & shader
+    // Home screen adaptive dot-matrix avatar & listening stats
     pub active_buffer: BufferKind,
-    pub home_selected: usize,
-    pub shader_phase: f32,
+    pub avatar: AvatarCache,
+    pub kitty_placement: Option<KittyPlacement>,
     pub stats: ListenStats,
 
     // Buffers data
@@ -115,6 +118,7 @@ pub struct App {
 
     // Playback state
     pub now_playing: Option<Track>,
+    pub current_audio_spec: Option<String>,
     pub playback_state: PlaybackState,
     pub position_secs: f64,
     pub duration_secs: f64,
@@ -142,8 +146,8 @@ impl App {
             cookie_path: config.resolved_cookie_path(),
             web_login_url: None,
             active_buffer: BufferKind::Home,
-            home_selected: 1, // focus on `playlist` by default
-            shader_phase: 0.0,
+            avatar: AvatarCache::load(),
+            kitty_placement: None,
             stats: ListenStats::load(),
             queue: Vec::new(),
             queue_playing_idx: None,
@@ -160,6 +164,7 @@ impl App {
             list_state,
             buffer_filter: String::new(),
             now_playing: None,
+            current_audio_spec: None,
             playback_state: PlaybackState::Stopped,
             position_secs: 0.0,
             duration_secs: 0.0,
@@ -173,26 +178,34 @@ impl App {
         }
     }
 
-    pub fn tick(&mut self) {
+    /// Tick background UI timers (listening stats & transient echo expiry).
+    /// Returns `true` if visible state changed and requires a redraw.
+    pub fn tick_timers(&mut self) -> bool {
         let playing = self.playback_state == PlaybackState::Playing;
-        self.stats.tick(playing);
+        let mut dirty = self.stats.tick(playing);
 
-        // Advance subtle ASCII shader phase smoothly
-        let step = if playing { 0.06 } else { 0.025 };
-        self.shader_phase = (self.shader_phase + step) % 1000.0;
-
-        // Auto-clear transient echo messages on Home screen to keep it whisper-clean
         if let Some(exp) = self.echo_expires {
             if Instant::now() >= exp && self.keymap.pending_display().is_none() {
                 self.echo_message.clear();
                 self.echo_is_error = false;
                 self.echo_expires = None;
+                dirty = true;
             }
         }
+        dirty
     }
 
     pub fn save_stats(&mut self) {
         self.stats.save();
+    }
+
+    pub fn display_audio_spec(&self) -> &str {
+        if let Some(spec) = &self.current_audio_spec {
+            if !spec.is_empty() {
+                return spec.as_str();
+            }
+        }
+        self.quality.default_spec_label()
     }
 
     pub fn set_echo(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -283,6 +296,9 @@ impl App {
                     self.position_secs = 0.0;
                 }
             }
+            BackendEvent::AudioSpecUpdated(spec) => {
+                self.current_audio_spec = Some(spec);
+            }
             BackendEvent::PlaybackProgress {
                 position_secs,
                 duration_secs,
@@ -308,13 +324,13 @@ impl App {
     }
 
     pub fn handle_key_event(&mut self, ev: KeyEvent) {
-        // 1. Minibuffer active takes full keyboard focus
+        // 1. Minibuffer active takes full keyboard focus (except Ctrl-C still cancels cleanly)
         if self.minibuffer != MinibufferMode::Inactive {
             self.handle_minibuffer_key(ev);
             return;
         }
 
-        // 2. Help view dismisses quickly on q / C-g / C-h / Esc
+        // 2. Help view dismisses quickly on q / C-g / C-h / RET
         if self.active_buffer == BufferKind::Help && self.keymap.pending_display().is_none() {
             let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
             if matches!(ev.code, KeyCode::Char('q') | KeyCode::Enter)
@@ -325,16 +341,26 @@ impl App {
             }
         }
 
-        // 3. On Home screen, TAB moves across `recent / playlist / help` cleanly
-        if self.active_buffer == BufferKind::Home && self.keymap.pending_display().is_none() {
+        // 3. Home direct single-key shortcuts (`r` recent, `p` playlist, `h` help, `q` quit)
+        if self.active_buffer == BufferKind::Home
+            && self.keymap.pending_display().is_none()
+            && ev.modifiers.is_empty()
+        {
             match ev.code {
-                KeyCode::Tab => {
-                    self.home_selected = (self.home_selected + 1) % HOME_ITEMS.len();
+                KeyCode::Char('r') => {
+                    self.execute_command(CommandId::ShowRecent);
                     return;
                 }
-                KeyCode::BackTab => {
-                    self.home_selected =
-                        (self.home_selected + HOME_ITEMS.len() - 1) % HOME_ITEMS.len();
+                KeyCode::Char('p') => {
+                    self.execute_command(CommandId::ShowPlaylists);
+                    return;
+                }
+                KeyCode::Char('h') => {
+                    self.execute_command(CommandId::ShowHelp);
+                    return;
+                }
+                KeyCode::Char('q') => {
+                    self.execute_command(CommandId::Quit);
                     return;
                 }
                 _ => {}
@@ -351,7 +377,7 @@ impl App {
             return;
         }
 
-        // 5. Feed key into Emacs keymap chord engine
+        // 5. Feed key into Emacs keymap chord engine (includes Space, Ctrl-C, M-x, C-x ...)
         match self.keymap.feed(ev) {
             KeyLookup::Matched(cmd) => self.execute_command(cmd),
             KeyLookup::Prefix(label) => {
@@ -484,7 +510,7 @@ impl App {
                     let clamped = v.clamp(0, 130);
                     self.volume = clamped;
                     let _ = self.cmd_tx.send(BackendCmd::SetVolume(clamped));
-                    self.set_echo(format!("音量 {clamped}%"), false);
+                    self.set_echo(format!("VOL {clamped}%"), false);
                 }
                 Err(_) => self.set_echo("请输入 0-130 之间的数字", true),
             },
@@ -616,38 +642,19 @@ impl App {
                     let _ = self.cmd_tx.send(BackendCmd::FetchRecentSongs);
                 }
             }
-            CommandId::NextLine => {
-                if self.active_buffer == BufferKind::Home {
-                    self.home_selected = (self.home_selected + 1) % HOME_ITEMS.len();
-                } else {
-                    self.move_selection(1);
-                }
-            }
-            CommandId::PreviousLine => {
-                if self.active_buffer == BufferKind::Home {
-                    self.home_selected =
-                        (self.home_selected + HOME_ITEMS.len() - 1) % HOME_ITEMS.len();
-                } else {
-                    self.move_selection(-1);
-                }
-            }
+            CommandId::NextLine => self.move_selection(1),
+            CommandId::PreviousLine => self.move_selection(-1),
             CommandId::ScrollDownPage => self.move_selection(10),
             CommandId::ScrollUpPage => self.move_selection(-10),
             CommandId::BeginningOfBuffer => {
-                if self.active_buffer == BufferKind::Home {
-                    self.home_selected = 0;
-                } else if self.current_visible_len() > 0 {
+                if self.current_visible_len() > 0 {
                     self.list_state.select(Some(0));
                 }
             }
             CommandId::EndOfBuffer => {
-                if self.active_buffer == BufferKind::Home {
-                    self.home_selected = HOME_ITEMS.len() - 1;
-                } else {
-                    let len = self.current_visible_len();
-                    if len > 0 {
-                        self.list_state.select(Some(len - 1));
-                    }
+                let len = self.current_visible_len();
+                if len > 0 {
+                    self.list_state.select(Some(len - 1));
                 }
             }
             CommandId::ActivateItem => self.activate_selected(),
@@ -671,8 +678,18 @@ impl App {
                 _ => self.switch_buffer(BufferKind::Home),
             },
             CommandId::TogglePlay => {
-                if self.now_playing.is_none() && !self.queue.is_empty() {
-                    self.play_queue_index(0);
+                if self.now_playing.is_none() {
+                    if !self.queue.is_empty() {
+                        self.play_queue_index(0);
+                    } else if !self.recent_tracks.is_empty() {
+                        self.queue = self.recent_tracks.clone();
+                        self.play_queue_index(0);
+                    } else if !self.local_tracks.is_empty() {
+                        self.queue = self.local_tracks.clone();
+                        self.play_queue_index(0);
+                    } else {
+                        self.set_echo("队列为空：按 r 打开最近播放或 p 打开歌单", false);
+                    }
                 } else {
                     let _ = self.cmd_tx.send(BackendCmd::TogglePause);
                 }
@@ -683,17 +700,12 @@ impl App {
             CommandId::NextTrack => self.advance_track(false),
             CommandId::PreviousTrack => self.previous_track(),
             CommandId::SeekForward => {
-                if self.active_buffer == BufferKind::Home {
-                    self.home_selected = (self.home_selected + 1) % HOME_ITEMS.len();
-                } else {
+                if self.now_playing.is_some() {
                     let _ = self.cmd_tx.send(BackendCmd::SeekRelative(5.0));
                 }
             }
             CommandId::SeekBackward => {
-                if self.active_buffer == BufferKind::Home {
-                    self.home_selected =
-                        (self.home_selected + HOME_ITEMS.len() - 1) % HOME_ITEMS.len();
-                } else {
+                if self.now_playing.is_some() {
                     let _ = self.cmd_tx.send(BackendCmd::SeekRelative(-5.0));
                 }
             }
@@ -707,12 +719,12 @@ impl App {
             CommandId::VolumeUp => {
                 self.volume = (self.volume + 5).min(130);
                 let _ = self.cmd_tx.send(BackendCmd::SetVolume(self.volume));
-                self.set_echo(format!("音量 {}%", self.volume), false);
+                self.set_echo(format!("VOL {}%", self.volume), false);
             }
             CommandId::VolumeDown => {
                 self.volume = (self.volume - 5).max(0);
                 let _ = self.cmd_tx.send(BackendCmd::SetVolume(self.volume));
-                self.set_echo(format!("音量 {}%", self.volume), false);
+                self.set_echo(format!("VOL {}%", self.volume), false);
             }
             CommandId::VolumePrompt => {
                 self.minibuffer = MinibufferMode::Prompt {
@@ -864,13 +876,7 @@ impl App {
     }
 
     fn activate_selected(&mut self) {
-        if self.active_buffer == BufferKind::Home {
-            match self.home_selected {
-                0 => self.execute_command(CommandId::ShowRecent),
-                1 => self.execute_command(CommandId::ShowPlaylists),
-                2 => self.execute_command(CommandId::ShowHelp),
-                _ => {}
-            }
+        if self.active_buffer == BufferKind::Home || self.active_buffer == BufferKind::Help {
             return;
         }
 
@@ -934,9 +940,9 @@ impl App {
         self.queue_playing_idx = Some(idx);
         self.duration_secs = (track.duration_ms as f64) / 1000.0;
         self.position_secs = 0.0;
+        self.current_audio_spec = track.audio_spec.clone();
         self.now_playing = Some(track.clone());
 
-        // Record into session recent history (supports both local and NetEase tracks)
         self.session_recent.retain(|t| t.source != track.source);
         self.session_recent.insert(0, track.clone());
         if self.session_recent.len() > 50 {
@@ -1020,11 +1026,25 @@ fn merge_recent(local_recent: &[Track], remote_recent: &[Track]) -> Vec<Track> {
 
 pub fn render(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    app.kitty_placement = None;
 
-    // Ultra-minimalist vertical layout:
-    // - Main canvas takes almost the entire screen
-    // - 1 sleek playback line (blank when nothing playing)
-    // - 1 Emacs echo/minibuffer line at the very bottom
+    // Unified pure #000000 backdrop across Home and all sub-views
+    f.render_widget(
+        Block::default().style(Style::default().bg(PURE_BLACK)),
+        area,
+    );
+
+    if app.active_buffer == BufferKind::Home {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(10), Constraint::Length(1)])
+            .split(area);
+
+        render_home_console(f, app, chunks[0]);
+        render_minibuffer(f, app, chunks[1], area);
+        return;
+    }
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1035,7 +1055,6 @@ pub fn render(f: &mut Frame, app: &mut App) {
         .split(area);
 
     match app.active_buffer {
-        BufferKind::Home => render_home(f, app, chunks[0]),
         BufferKind::Help => render_help_view(f, app, chunks[0]),
         _ => render_list_view(f, app, chunks[0]),
     }
@@ -1044,91 +1063,242 @@ pub fn render(f: &mut Frame, app: &mut App) {
     render_minibuffer(f, app, chunks[2], area);
 }
 
-/// Minimalist Home screen faithfully matching Image #1, #2, #3:
-/// - Top-left: username after login (clean blank before login)
-/// - Center: pixel-shadow ASCII shader `MUSIC`
-/// - Below: `Time of listen: HH:MM:SS`
-/// - Below: `recent        playlist        help`
-fn render_home(f: &mut Frame, app: &App, area: Rect) {
-    // 1. Top-left user nickname (shown cleanly after login, blank when guest)
-    if let Some(u) = &app.user {
-        if area.height >= 2 && area.width >= 6 {
-            let user_area = Rect::new(area.x + 2, area.y + 1, area.width.saturating_sub(4), 1);
-            let user_line = Line::from(Span::styled(
-                u.nickname.as_str(),
-                Style::default().fg(TEXT_BRIGHT),
-            ));
-            f.render_widget(Paragraph::new(user_line), user_area);
+/// Centered Wired/Lain-style terminal console card on pure black (#000000):
+/// - Fixed-proportion card (~68 cols x 34 rows, gracefully shrinking on smaller terminals)
+/// - Plain single-line border (`┌ ─ ┐ │ └ ┘`) & inner horizontal divider (`├ ─ ┤`) in `#857BC1`
+/// - Upper pane (~68%): centered phosphor-green (`#4FD18B`) dot-matrix avatar from `assets/lain.txt`
+/// - Lower pane (~32%): 8-line Lisc audio boot console + `[ LISC CONSOLE ]` / key hints
+/// - Below card: 1-2 blank lines + 2 centered minimalist tip lines
+fn render_home_console(f: &mut Frame, app: &mut App, area: Rect) {
+    if area.width < 20 || area.height < 12 {
+        return;
+    }
+
+    // Adaptive fixed-proportion centered card:
+    // - Standard terminals (~100-140 cols): ~68x34
+    // - Large terminals (160+ cols): smoothly scales up to ~88x42 for richer ▪ dot-matrix detail
+    // - Small terminals: automatically shrinks and stays centered without overflow
+    let target_w = ((area.width as u32 * 56) / 100).clamp(68, 88) as u16;
+    let card_w = target_w.min(area.width.saturating_sub(2)).max(20);
+
+    let tip_gap: u16 = if area.height >= 39 { 2 } else { 1 };
+    let footer_h = tip_gap + 2; // gap + 2 tip lines
+    let max_card_h = area.height.saturating_sub(footer_h);
+    let target_h = ((area.height as u32 * 84) / 100).clamp(34, 42) as u16;
+    let card_h = target_h.min(max_card_h).max(11).min(area.height);
+
+    let total_h = (card_h + footer_h).min(area.height);
+    let card_x = area.x + area.width.saturating_sub(card_w) / 2;
+    let card_y = area.y + area.height.saturating_sub(total_h) / 2;
+    let card_rect = Rect::new(card_x, card_y, card_w, card_h);
+
+    // 1. Outer plain single-line border in #857BC1 on pure black background
+    let border_style = Style::default().fg(CARD_PURPLE).bg(PURE_BLACK);
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Plain)
+        .border_style(border_style)
+        .style(Style::default().bg(PURE_BLACK));
+    f.render_widget(outer, card_rect);
+
+    let inner_w = card_w.saturating_sub(2);
+    let inner_h = card_h.saturating_sub(2);
+    if inner_w < 10 || inner_h < 9 {
+        return;
+    }
+
+    // Reserve lower console height (~30%-35% of card, holding all 8 console rows cleanly)
+    let lower_h: u16 = if inner_h >= 24 {
+        9
+    } else {
+        8.min(inner_h.saturating_sub(2))
+    };
+    let upper_h = inner_h.saturating_sub(lower_h + 1); // 1 row for `├────┤` divider
+    let divider_y = card_y + 1 + upper_h;
+
+    // 2. Upper pane: Kitty Graphics pixel-perfect original CRT image (when supported and no popup)
+    //    or universal 24-bit ANSI half-block/dot adaptive fallback
+    if upper_h > 0 {
+        let upper_rect = Rect::new(card_x + 1, card_y + 1, inner_w, upper_h);
+        if app.avatar.uses_kitty() && app.minibuffer == MinibufferMode::Inactive {
+            app.kitty_placement = app.avatar.fit_kitty_placement(upper_rect);
+        } else {
+            render_avatar_pane(f, &mut app.avatar, upper_rect);
         }
     }
 
-    // 2. Centered hero block (Logo + Time of listen + horizontal nav)
-    let use_big_logo = area.width >= LOGO_WIDTH + 4 && area.height >= LOGO_HEIGHT + 9;
-    let logo_h = if use_big_logo { LOGO_HEIGHT } else { 1 };
-    let block_h = logo_h + 1 + 1 + 2 + 1; // logo + gap + time + 2-line gap + nav
-    let start_y = area.y + area.height.saturating_sub(block_h) / 2;
+    // 3. Seamless #857BC1 horizontal split line (`├──────┤`)
+    let divider_str = format!("├{}┤", "─".repeat(inner_w as usize));
+    let divider_rect = Rect::new(card_x, divider_y, card_w, 1);
+    f.render_widget(
+        Paragraph::new(Span::styled(divider_str, border_style)),
+        divider_rect,
+    );
 
-    // 2a. Pixel-shadow ASCII shader `MUSIC`
-    let logo_rect = Rect::new(area.x, start_y, area.width, logo_h);
-    if use_big_logo {
-        let lines = render_music_logo(app.shader_phase, app.playback_state == PlaybackState::Playing);
-        f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), logo_rect);
-    } else {
-        let fallback = Line::from(Span::styled(
-            "M U S I C",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ));
-        f.render_widget(
-            Paragraph::new(fallback).alignment(Alignment::Center),
-            logo_rect,
-        );
-    }
+    // 4. Lower pane: 8-line boot console with 1-col horizontal padding
+    let pad_x = card_x + 2;
+    let content_w = inner_w.saturating_sub(2);
+    let lower_y = divider_y + 1;
+    let lower_rect = Rect::new(pad_x, lower_y, content_w, lower_h);
+    render_console_pane(f, app, lower_rect);
 
-    // 2b. `Time of listen: 00:00:00`
-    let time_y = start_y + logo_h + 1;
-    if time_y < area.y + area.height {
-        let time_rect = Rect::new(area.x, time_y, area.width, 1);
-        let time_line = Line::from(vec![
-            Span::styled("Time of listen: ", Style::default().fg(TEXT_MUTED)),
+    // 5. Bottom outer area: 1-2 blank lines + 2 centered minimalist tip lines
+    let tip1_y = card_y + card_h + tip_gap;
+    if tip1_y < area.y + area.height {
+        let tip1_rect = Rect::new(area.x, tip1_y, area.width, 1);
+        let tip1 = Line::from(vec![
+            Span::styled("· tip: ", Style::default().fg(CONSOLE_DIM).bg(PURE_BLACK)),
+            Span::styled("(lisc)", Style::default().fg(CARD_PURPLE).bg(PURE_BLACK)),
             Span::styled(
-                app.stats.format_hms(),
-                Style::default().fg(TEXT_BRIGHT),
+                " connects the pulse to the sound stream.",
+                Style::default().fg(CONSOLE_DIM).bg(PURE_BLACK),
             ),
         ]);
+        f.render_widget(Paragraph::new(tip1).alignment(Alignment::Center), tip1_rect);
+    }
+
+    let tip2_y = tip1_y + 1;
+    if tip2_y < area.y + area.height {
+        let tip2_rect = Rect::new(area.x, tip2_y, area.width, 1);
+        let prompt_text = if app.playback_state == PlaybackState::Playing {
+            "STREAM ACTIVE · PRESS SPACE TO PAUSE"
+        } else {
+            "PRESS SPACE TO START LISTENING"
+        };
+        let tip2 = Line::from(Span::styled(
+            prompt_text,
+            Style::default().fg(CONSOLE_SOFT).bg(PURE_BLACK),
+        ));
+        f.render_widget(Paragraph::new(tip2).alignment(Alignment::Center), tip2_rect);
+    }
+}
+
+fn render_avatar_pane(f: &mut Frame, avatar: &mut AvatarCache, area: Rect) {
+    let lines = avatar.lines_for_area(area.width, area.height);
+    if lines.is_empty() {
+        return;
+    }
+
+    let render_h = (lines.len() as u16).min(area.height);
+    let offset_y = area.height.saturating_sub(render_h) / 2;
+    let target = Rect::new(area.x, area.y + offset_y, area.width, render_h);
+
+    f.render_widget(
+        Paragraph::new(lines.to_vec())
+            .alignment(Alignment::Center)
+            .style(Style::default().bg(PURE_BLACK)),
+        target,
+    );
+}
+
+fn render_console_pane(f: &mut Frame, app: &App, area: Rect) {
+    if area.width < 12 || area.height == 0 {
+        return;
+    }
+
+    let username = app
+        .user
+        .as_ref()
+        .map(|u| u.nickname.as_str())
+        .unwrap_or("guest");
+
+    let purple = Style::default().fg(CARD_PURPLE).bg(PURE_BLACK);
+    let light = Style::default().fg(CONSOLE_LIGHT).bg(PURE_BLACK);
+    let soft = Style::default().fg(CONSOLE_SOFT).bg(PURE_BLACK);
+    let green = Style::default().fg(PHOSPHOR_GREEN).bg(PURE_BLACK);
+
+    // Line 1: Left `LISC AUDIO / {username}` (original username casing) + Right `Today: HH:MM:SS`
+    let today_hms = app.stats.format_today_hms();
+    let today_len = "Today: ".len() + today_hms.len();
+    let header_left = format!("LISC AUDIO / {username}");
+    let line1_rect = Rect::new(area.x, area.y, area.width, 1);
+    f.render_widget(
+        Paragraph::new(Span::styled(header_left.as_str(), purple))
+            .style(Style::default().bg(PURE_BLACK)),
+        line1_rect,
+    );
+    if area.width as usize >= header_left.chars().count() + today_len + 2 {
+        let crt_label = Style::default()
+            .fg(Color::Rgb(52, 148, 98))
+            .bg(PURE_BLACK);
+        let crt_digits = Style::default()
+            .fg(if app.playback_state == PlaybackState::Playing {
+                Color::Rgb(108, 244, 174)
+            } else {
+                PHOSPHOR_GREEN
+            })
+            .bg(PURE_BLACK)
+            .add_modifier(Modifier::BOLD);
+        let today_line = Line::from(vec![
+            Span::styled("Today: ", crt_label),
+            Span::styled(today_hms, crt_digits),
+        ]);
         f.render_widget(
-            Paragraph::new(time_line).alignment(Alignment::Center),
-            time_rect,
+            Paragraph::new(today_line)
+                .alignment(Alignment::Right)
+                .style(Style::default().bg(PURE_BLACK)),
+            line1_rect,
         );
     }
 
-    // 2c. Horizontal minimalist nav: `recent        playlist        help`
-    let nav_y = time_y + 3;
-    if nav_y < area.y + area.height {
-        let nav_rect = Rect::new(area.x, nav_y, area.width, 1);
-        let mut spans: Vec<Span> = Vec::new();
-        for (idx, label) in HOME_ITEMS.iter().enumerate() {
-            if idx > 0 {
-                spans.push(Span::raw("        "));
-            }
-            if idx == app.home_selected {
-                spans.push(Span::styled(
-                    *label,
-                    Style::default()
-                        .fg(ACCENT)
-                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                ));
-            } else {
-                spans.push(Span::styled(*label, Style::default().fg(TEXT_MUTED)));
-            }
+    // Line 6: `[######] Music Listener {username}.node.1 is active.` (original username casing)
+    let status_tail = match &app.now_playing {
+        Some(t) if app.playback_state == PlaybackState::Playing => {
+            format!(
+                "] ▶ {} ({}/{})",
+                t.display_title(),
+                format_mmss(app.position_secs),
+                format_mmss(app.duration_secs)
+            )
         }
+        Some(t) if app.playback_state == PlaybackState::Paused => {
+            format!("] ⏸ {} (paused)", t.display_title())
+        }
+        _ => format!("] Music Listener {username}.node.1 is active."),
+    };
+
+    let body_lines: Vec<Line> = vec![
+        Line::from(Span::styled("BREATHING . LISTENING . LOOP", soft)),
+        Line::from(""),
+        Line::from(Span::styled(r#"(boot :audio "LISC-ENGINE v1.0.0")"#, light)),
+        Line::from(Span::styled(";; STREAM-READY", purple)),
+        Line::from(vec![
+            Span::styled("[", light),
+            Span::styled("######", green),
+            Span::styled(status_tail, light),
+        ]),
+    ];
+
+    let body_h = area.height.saturating_sub(2);
+    if body_h > 0 {
+        let body_rect = Rect::new(area.x, area.y + 1, area.width, body_h);
         f.render_widget(
-            Paragraph::new(Line::from(spans)).alignment(Alignment::Center),
-            nav_rect,
+            Paragraph::new(body_lines).style(Style::default().bg(PURE_BLACK)),
+            body_rect,
+        );
+    }
+
+    // Bottom row of lower pane (Line 8): left `[ LISC CONSOLE ]`, right `Space: play/pause   Ctrl-C: quit`
+    let footer_y = area.y + area.height.saturating_sub(1);
+    let footer_rect = Rect::new(area.x, footer_y, area.width, 1);
+
+    let left_label = "[ LISC CONSOLE ]";
+    let right_label = "Space: play/pause   Ctrl-C: quit";
+    f.render_widget(
+        Paragraph::new(Span::styled(left_label, soft)).style(Style::default().bg(PURE_BLACK)),
+        footer_rect,
+    );
+    if area.width as usize >= left_label.len() + right_label.len() + 2 {
+        f.render_widget(
+            Paragraph::new(Span::styled(right_label, Style::default().fg(CONSOLE_DIM).bg(PURE_BLACK)))
+                .alignment(Alignment::Right),
+            footer_rect,
         );
     }
 }
 
 /// Minimalist top header shared by sub-views (`recent`, `playlist`, `local`, `help`, etc.)
+/// styled in the unified Wired Console palette (`#000000` + `#857BC1` + `#4FD18B`).
 fn render_subview_header(f: &mut Frame, app: &App, area: Rect) {
     if area.height < 2 {
         return;
@@ -1138,32 +1308,40 @@ fn render_subview_header(f: &mut Frame, app: &App, area: Rect) {
         if let Some(u) = &app.user {
             s.push(Span::styled(
                 u.nickname.as_str(),
-                Style::default().fg(TEXT_BRIGHT),
+                Style::default().fg(CONSOLE_LIGHT).bg(PURE_BLACK),
             ));
-            s.push(Span::styled("  ·  ", Style::default().fg(TEXT_DIM)));
+            s.push(Span::styled("  ·  ", Style::default().fg(CONSOLE_DIM).bg(PURE_BLACK)));
         }
         s.push(Span::styled(
             app.view_breadcrumb(),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(CARD_PURPLE)
+                .bg(PURE_BLACK)
+                .add_modifier(Modifier::BOLD),
         ));
         if !app.buffer_filter.is_empty() {
             s.push(Span::styled(
                 format!("  [/{}]", app.buffer_filter),
-                Style::default().fg(TEXT_MUTED),
+                Style::default().fg(PHOSPHOR_GREEN).bg(PURE_BLACK),
             ));
         }
         s
     };
 
     let header_rect = Rect::new(area.x + 2, area.y + 1, area.width.saturating_sub(4), 1);
-    f.render_widget(Paragraph::new(Line::from(left_spans)), header_rect);
+    f.render_widget(
+        Paragraph::new(Line::from(left_spans)).style(Style::default().bg(PURE_BLACK)),
+        header_rect,
+    );
 
     let hint_line = Line::from(Span::styled(
-        "q back · M-x cmd",
-        Style::default().fg(TEXT_DIM),
+        format!("{}   ·   q back · M-x cmd", app.display_audio_spec()),
+        Style::default().fg(CONSOLE_DIM).bg(PURE_BLACK),
     ));
     f.render_widget(
-        Paragraph::new(hint_line).alignment(Alignment::Right),
+        Paragraph::new(hint_line)
+            .alignment(Alignment::Right)
+            .style(Style::default().bg(PURE_BLACK)),
         header_rect,
     );
 
@@ -1171,7 +1349,8 @@ fn render_subview_header(f: &mut Frame, app: &App, area: Rect) {
         let sep = "─".repeat(area.width.saturating_sub(4) as usize);
         let sep_rect = Rect::new(area.x + 2, area.y + 2, area.width.saturating_sub(4), 1);
         f.render_widget(
-            Paragraph::new(Span::styled(sep, Style::default().fg(DIVIDER_COLOR))),
+            Paragraph::new(Span::styled(sep, Style::default().fg(SUB_DIVIDER).bg(PURE_BLACK)))
+                .style(Style::default().bg(PURE_BLACK)),
             sep_rect,
         );
     }
@@ -1194,11 +1373,11 @@ fn render_list_view(f: &mut Frame, app: &mut App, area: Rect) {
         let mut out = Vec::new();
         if app.has_local_playlist_entry() {
             out.push(ListItem::new(Line::from(vec![
-                Span::styled("[LOCAL] ", Style::default().fg(Color::Rgb(110, 200, 145))),
-                Span::styled("Local Music", Style::default().fg(TEXT_BRIGHT)),
+                Span::styled("[LOCAL] ", Style::default().fg(PHOSPHOR_GREEN)),
+                Span::styled("Local Music", Style::default().fg(CONSOLE_LIGHT)),
                 Span::styled(
                     format!("  ({} 首)", app.local_tracks.len()),
-                    Style::default().fg(TEXT_DIM),
+                    Style::default().fg(CONSOLE_DIM),
                 ),
             ])));
         }
@@ -1206,18 +1385,18 @@ fn render_list_view(f: &mut Frame, app: &mut App, area: Rect) {
         for (row, &idx) in indices.iter().enumerate() {
             let pl = &app.playlists[idx];
             out.push(ListItem::new(Line::from(vec![
-                Span::styled(format!("{:>2}. ", row + 1), Style::default().fg(TEXT_DIM)),
-                Span::styled(pl.name.clone(), Style::default().fg(TEXT_BRIGHT)),
+                Span::styled(format!("{:>2}. ", row + 1), Style::default().fg(CONSOLE_DIM)),
+                Span::styled(pl.name.clone(), Style::default().fg(CONSOLE_LIGHT)),
                 Span::styled(
                     format!("  {} 首", pl.track_count),
-                    Style::default().fg(TEXT_DIM),
+                    Style::default().fg(CONSOLE_DIM),
                 ),
             ])));
         }
         if out.is_empty() {
             out.push(ListItem::new(Line::from(Span::styled(
                 "暂无歌单（C-x l 扫码登录，或 C-x C-f 扫描本地音乐）",
-                Style::default().fg(TEXT_DIM),
+                Style::default().fg(CONSOLE_DIM),
             ))));
         }
         out
@@ -1234,7 +1413,7 @@ fn render_list_view(f: &mut Frame, app: &mut App, area: Rect) {
                     BufferKind::Search => "按 C-x s 或 M-x search 搜索网易云歌曲",
                     _ => "列表为空",
                 },
-                Style::default().fg(TEXT_DIM),
+                Style::default().fg(CONSOLE_DIM),
             )))]
         } else {
             indices
@@ -1245,19 +1424,27 @@ fn render_list_view(f: &mut Frame, app: &mut App, area: Rect) {
                     let is_playing = playing_source == Some(&t.source);
                     let marker = if is_playing { "▶ " } else { "  " };
                     let tag = if t.display_source() == "LOCAL" {
-                        Span::styled("LOCAL ", Style::default().fg(Color::Rgb(110, 200, 145)))
+                        Span::styled("LOCAL ", Style::default().fg(PHOSPHOR_GREEN))
                     } else {
                         Span::raw("")
                     };
                     ListItem::new(Line::from(vec![
                         Span::styled(
                             format!("{marker}{:>3}. ", row + 1),
-                            Style::default().fg(if is_playing { ACCENT } else { TEXT_DIM }),
+                            Style::default().fg(if is_playing {
+                                PHOSPHOR_GREEN
+                            } else {
+                                CONSOLE_DIM
+                            }),
                         ),
                         tag,
                         Span::styled(
                             t.name.clone(),
-                            Style::default().fg(if is_playing { ACCENT } else { TEXT_BRIGHT }),
+                            Style::default().fg(if is_playing {
+                                PHOSPHOR_GREEN
+                            } else {
+                                CONSOLE_LIGHT
+                            }),
                         ),
                         Span::styled(
                             if t.artist.is_empty() {
@@ -1265,11 +1452,11 @@ fn render_list_view(f: &mut Frame, app: &mut App, area: Rect) {
                             } else {
                                 format!("  —  {}", t.artist)
                             },
-                            Style::default().fg(TEXT_MUTED),
+                            Style::default().fg(CONSOLE_SOFT),
                         ),
                         Span::styled(
                             format!("   {}", format_mmss(t.duration_ms as f64 / 1000.0)),
-                            Style::default().fg(TEXT_DIM),
+                            Style::default().fg(CONSOLE_DIM),
                         ),
                     ]))
                 })
@@ -1278,10 +1465,11 @@ fn render_list_view(f: &mut Frame, app: &mut App, area: Rect) {
     };
 
     let list = List::new(items)
+        .style(Style::default().bg(PURE_BLACK))
         .highlight_style(
             Style::default()
-                .fg(TEXT_BRIGHT)
-                .bg(Color::Rgb(34, 37, 44))
+                .fg(CONSOLE_LIGHT)
+                .bg(SELECT_BG)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_symbol("› ");
@@ -1298,18 +1486,21 @@ fn render_help_view(f: &mut Frame, app: &App, area: Rect) {
     let lines = vec![
         Line::from(Span::styled(
             "Emacs Keybindings & M-x Commands",
-            Style::default().fg(TEXT_BRIGHT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(CARD_PURPLE)
+                .bg(PURE_BLACK)
+                .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
+        help_row("r / p / h", "主页快捷键直达：recent / playlist / help"),
+        help_row("Space", "播放 / 暂停        Ctrl-C / q (主页) 退出程序"),
         help_row("M-x / ESC x", "打开命令器（模糊匹配 · TAB 补全 · 支持直接带参如 M-x search 周杰伦）"),
         help_row("C-g", "取消当前前缀 / 退出 Minibuffer / 清除过滤"),
-        help_row("C-n / C-p", "下移 / 上移    (主页上亦可切换 recent / playlist / help)"),
-        help_row("C-f / C-b", "主页切换选项 · 列表页快进/快退 5s  (M-f / M-b 随时快进/快退)"),
-        help_row("C-v / M-v", "向下 / 向上翻页    M-< / M-> 跳至顶部 / 底部"),
-        help_row("RET / q", "播放曲目或进入歌单 / 返回上一层或主页"),
-        help_row("SPC", "播放 / 暂停        M-n / M-p 下一首 / 上一首"),
+        help_row("C-n / C-p", "列表下移 / 上移    C-v / M-v 向下 / 向上翻页"),
+        help_row("M-< / M->", "跳至顶部 / 底部    RET 播放曲目或进入歌单 · q 返回上一层"),
+        help_row("M-n / M-p", "下一首 / 上一首    C-f / C-b 快进 / 快退 5s"),
         help_row("M-= / M--", "音量 +5 / -5       M-m 切换播放模式 · M-a 加入队列"),
-        help_row("C-s", "当前列表过滤       C-x b 在 Buffer 间轮换"),
+        help_row("C-s / C-x b", "过滤当前列表       在 Buffer 间轮换"),
         help_row("C-x h / r / p", "主页 / 最近播放 / 歌单   C-x d 每日推荐 · C-x s 搜索"),
         help_row("C-x C-f", "扫描本地音乐目录或文件 (mp3/flac/m4a/ogg/opus/wav)"),
         help_row("C-x l", "跳转浏览器二维码扫码登录（共享 ~/.local/share/go-musicfox/cookie）"),
@@ -1322,30 +1513,36 @@ fn render_help_view(f: &mut Frame, app: &App, area: Rect) {
         area.width.saturating_sub(8),
         area.height.saturating_sub(5),
     );
-    f.render_widget(Paragraph::new(lines), content_area);
+    f.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(PURE_BLACK)),
+        content_area,
+    );
 }
 
 fn help_row(key: &'static str, desc: &'static str) -> Line<'static> {
     Line::from(vec![
         Span::styled(
             format!("{key:<16}"),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(PHOSPHOR_GREEN)
+                .bg(PURE_BLACK)
+                .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(desc, Style::default().fg(TEXT_MUTED)),
+        Span::styled(desc, Style::default().fg(CONSOLE_SOFT).bg(PURE_BLACK)),
     ])
 }
 
-/// Ultra-slim 1-line playback strip (completely blank when nothing is loaded!)
+/// Ultra-slim 1-line playback strip shown in sub-views (omitted on Home console view)
 fn render_slim_player_line(f: &mut Frame, app: &App, area: Rect) {
     let Some(track) = &app.now_playing else {
         return;
     };
 
-    let icon = match app.playback_state {
-        PlaybackState::Playing => "▶",
-        PlaybackState::Paused => "⏸",
-        PlaybackState::Loading => "…",
-        PlaybackState::Stopped => "■",
+    let (icon, icon_color) = match app.playback_state {
+        PlaybackState::Playing => ("▶", PHOSPHOR_GREEN),
+        PlaybackState::Paused => ("⏸", CARD_PURPLE),
+        PlaybackState::Loading => ("…", CARD_PURPLE),
+        PlaybackState::Stopped => ("■", CONSOLE_DIM),
     };
 
     let bar_len: usize = 16;
@@ -1359,24 +1556,30 @@ fn render_slim_player_line(f: &mut Frame, app: &App, area: Rect) {
     let bar_empty = "─".repeat(bar_len - filled);
 
     let line = Line::from(vec![
-        Span::styled(format!("  {icon} "), Style::default().fg(ACCENT)),
-        Span::styled(track.display_title(), Style::default().fg(TEXT_BRIGHT)),
-        Span::styled("   ", Style::default()),
-        Span::styled(bar_filled, Style::default().fg(ACCENT)),
-        Span::styled(bar_empty, Style::default().fg(DIVIDER_COLOR)),
+        Span::styled(format!("  {icon} "), Style::default().fg(icon_color).bg(PURE_BLACK)),
+        Span::styled(
+            track.display_title(),
+            Style::default().fg(CONSOLE_LIGHT).bg(PURE_BLACK),
+        ),
+        Span::styled("   ", Style::default().bg(PURE_BLACK)),
+        Span::styled(bar_filled, Style::default().fg(CARD_PURPLE).bg(PURE_BLACK)),
+        Span::styled(bar_empty, Style::default().fg(SUB_DIVIDER).bg(PURE_BLACK)),
         Span::styled(
             format!(
-                "  {} / {}   {}%  {}",
+                "  {} / {}   VOL {}%   {}",
                 format_mmss(app.position_secs),
                 format_mmss(app.duration_secs),
                 app.volume,
                 app.play_mode.as_str(),
             ),
-            Style::default().fg(TEXT_DIM),
+            Style::default().fg(CONSOLE_DIM).bg(PURE_BLACK),
         ),
     ]);
 
-    f.render_widget(Paragraph::new(line), area);
+    f.render_widget(
+        Paragraph::new(line).style(Style::default().bg(PURE_BLACK)),
+        area,
+    );
 }
 
 fn render_minibuffer(f: &mut Frame, app: &App, echo_area: Rect, full_area: Rect) {
@@ -1385,14 +1588,15 @@ fn render_minibuffer(f: &mut Frame, app: &App, echo_area: Rect, full_area: Rect)
             if let Some(prefix) = app.keymap.pending_display() {
                 let p = Paragraph::new(Line::from(vec![
                     Span::raw("  "),
-                    Span::styled(prefix, Style::default().fg(ACCENT)),
-                ]));
+                    Span::styled(prefix, Style::default().fg(CARD_PURPLE).bg(PURE_BLACK)),
+                ]))
+                .style(Style::default().bg(PURE_BLACK));
                 f.render_widget(p, echo_area);
             } else if !app.echo_message.is_empty() {
                 let style = if app.echo_is_error {
-                    Style::default().fg(ACCENT)
+                    Style::default().fg(ERROR_ROSE).bg(PURE_BLACK)
                 } else {
-                    Style::default().fg(TEXT_DIM)
+                    Style::default().fg(CONSOLE_DIM).bg(PURE_BLACK)
                 };
                 let p = Paragraph::new(format!("  {}", app.echo_message)).style(style);
                 f.render_widget(p, echo_area);
@@ -1403,24 +1607,36 @@ fn render_minibuffer(f: &mut Frame, app: &App, echo_area: Rect, full_area: Rect)
                 Span::raw("  "),
                 Span::styled(
                     prompt.as_str(),
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(CARD_PURPLE)
+                        .bg(PURE_BLACK)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(input.as_str(), Style::default().fg(TEXT_BRIGHT)),
-                Span::styled("▏", Style::default().fg(ACCENT)),
+                Span::styled(input.as_str(), Style::default().fg(CONSOLE_LIGHT).bg(PURE_BLACK)),
+                Span::styled("▏", Style::default().fg(PHOSPHOR_GREEN).bg(PURE_BLACK)),
             ]);
-            f.render_widget(Paragraph::new(line), echo_area);
+            f.render_widget(
+                Paragraph::new(line).style(Style::default().bg(PURE_BLACK)),
+                echo_area,
+            );
         }
         MinibufferMode::CommandPalette { input, selected } => {
             let line = Line::from(vec![
                 Span::raw("  "),
                 Span::styled(
                     "M-x ",
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(CARD_PURPLE)
+                        .bg(PURE_BLACK)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(input.as_str(), Style::default().fg(TEXT_BRIGHT)),
-                Span::styled("▏", Style::default().fg(ACCENT)),
+                Span::styled(input.as_str(), Style::default().fg(CONSOLE_LIGHT).bg(PURE_BLACK)),
+                Span::styled("▏", Style::default().fg(PHOSPHOR_GREEN).bg(PURE_BLACK)),
             ]);
-            f.render_widget(Paragraph::new(line), echo_area);
+            f.render_widget(
+                Paragraph::new(line).style(Style::default().bg(PURE_BLACK)),
+                echo_area,
+            );
 
             let cmd_part = input.split_whitespace().next().unwrap_or("");
             let candidates: Vec<&CommandSpec> = filter_commands(cmd_part);
@@ -1435,7 +1651,7 @@ fn render_minibuffer(f: &mut Frame, app: &App, echo_area: Rect, full_area: Rect)
             let items: Vec<ListItem> = if candidates.is_empty() {
                 vec![ListItem::new(Span::styled(
                     "  (no match)",
-                    Style::default().fg(TEXT_DIM),
+                    Style::default().fg(CONSOLE_DIM).bg(PURE_BLACK),
                 ))]
             } else {
                 let start = selected.saturating_sub(visible_rows as usize - 1);
@@ -1451,16 +1667,12 @@ fn render_minibuffer(f: &mut Frame, app: &App, echo_area: Rect, full_area: Rect)
                         } else {
                             format!("[{}]", spec.default_keys)
                         };
-                        let bg = if is_sel {
-                            Color::Rgb(38, 41, 49)
-                        } else {
-                            Color::Reset
-                        };
+                        let bg = if is_sel { SELECT_BG } else { PURE_BLACK };
                         ListItem::new(Line::from(vec![
                             Span::styled(
                                 format!(" {:<18}", spec.name),
                                 Style::default()
-                                    .fg(if is_sel { ACCENT } else { TEXT_BRIGHT })
+                                    .fg(if is_sel { CARD_PURPLE } else { CONSOLE_LIGHT })
                                     .bg(bg)
                                     .add_modifier(if is_sel {
                                         Modifier::BOLD
@@ -1470,12 +1682,14 @@ fn render_minibuffer(f: &mut Frame, app: &App, echo_area: Rect, full_area: Rect)
                             ),
                             Span::styled(
                                 format!("{:<10}", key_hint),
-                                Style::default().fg(TEXT_DIM).bg(bg),
+                                Style::default()
+                                    .fg(if is_sel { PHOSPHOR_GREEN } else { CONSOLE_DIM })
+                                    .bg(bg),
                             ),
                             Span::styled(
                                 spec.doc,
                                 Style::default()
-                                    .fg(if is_sel { TEXT_BRIGHT } else { TEXT_MUTED })
+                                    .fg(if is_sel { CONSOLE_LIGHT } else { CONSOLE_SOFT })
                                     .bg(bg),
                             ),
                         ]))
@@ -1483,15 +1697,18 @@ fn render_minibuffer(f: &mut Frame, app: &App, echo_area: Rect, full_area: Rect)
                     .collect()
             };
 
-            let list = List::new(items).block(
-                Block::default()
-                    .borders(Borders::TOP)
-                    .border_style(Style::default().fg(DIVIDER_COLOR))
-                    .title(Span::styled(
-                        " M-x completions (C-n/C-p · TAB · RET · C-g) ",
-                        Style::default().fg(TEXT_DIM),
-                    )),
-            );
+            let list = List::new(items)
+                .style(Style::default().bg(PURE_BLACK))
+                .block(
+                    Block::default()
+                        .borders(Borders::TOP)
+                        .border_style(Style::default().fg(CARD_PURPLE))
+                        .style(Style::default().bg(PURE_BLACK))
+                        .title(Span::styled(
+                            " M-x completions (C-n/C-p · TAB · RET · C-g) ",
+                            Style::default().fg(CONSOLE_DIM),
+                        )),
+                );
             f.render_widget(list, popup_area);
         }
     }
@@ -1527,29 +1744,74 @@ mod tests {
     }
 
     #[test]
-    fn test_minimalist_home_layout_guest_and_logged_in() {
+    fn test_home_wired_console_card_and_interactions() {
         let cfg = AppConfig::default();
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut app = App::new(&cfg, tx);
-
-        // Guest screen: no username in top-left, has pixel MUSIC + Time of listen + nav
-        let guest_view = render_to_string(&mut app, 80, 24);
-        assert!(!guest_view.contains("Binarydata_cyz"));
-        assert!(guest_view.contains("███╗   ███╗"));
-        assert!(guest_view.contains("Time of listen:"));
-        assert!(guest_view.contains("recent"));
-        assert!(guest_view.contains("playlist"));
-        assert!(guest_view.contains("help"));
-
-        // Logged-in screen: username appears in top-left (line index 1)
         app.user = Some(UserProfile {
             uid: 517709668,
             nickname: "Binarydata_cyz".to_string(),
         });
-        let logged_in = render_to_string(&mut app, 80, 24);
-        let second_line = logged_in.lines().nth(1).unwrap_or("");
-        assert!(second_line.trim_start().starts_with("Binarydata_cyz"));
-        assert!(logged_in.contains("███╗   ███╗"));
-        assert!(logged_in.contains("Time of listen:"));
+
+        let view = render_to_string(&mut app, 100, 42);
+
+        // Card plain borders & horizontal divider
+        assert!(view.contains('┌'));
+        assert!(view.contains('┐'));
+        assert!(view.contains('├'));
+        assert!(view.contains('┤'));
+        assert!(view.contains('└'));
+        assert!(view.contains('┘'));
+
+        // Boot console text (original username casing + Today: right-aligned on Line 1)
+        let line1 = view
+            .lines()
+            .find(|l| l.contains("LISC AUDIO / Binarydata_cyz"))
+            .expect("header line with original username casing");
+        assert!(line1.contains("Today: "));
+        assert!(!view.contains("BINARYDATA_CYZ"));
+        assert!(view.contains("BREATHING . LISTENING . LOOP"));
+        assert!(view.contains(r#"(boot :audio "LISC-ENGINE v1.0.0")"#));
+        assert!(view.contains(";; STREAM-READY"));
+        assert!(view.contains("[######] Music Listener Binarydata_cyz.node.1 is active."));
+        assert!(view.contains("[ LISC CONSOLE ]"));
+        assert!(view.contains("Space: play/pause   Ctrl-C: quit"));
+
+        // Bottom outer hints
+        assert!(view.contains("· tip: (lisc) connects the pulse to the sound stream."));
+        assert!(view.contains("PRESS SPACE TO START LISTENING"));
+
+        // Old Home elements removed
+        assert!(!view.contains("Happy listening,"));
+        assert!(!view.contains("███╗   ███╗"));
+
+        // Routing shortcuts still work on Home
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert_eq!(app.active_buffer, BufferKind::Recent);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(app.active_buffer, BufferKind::Home);
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(app.active_buffer, BufferKind::Playlists);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(app.active_buffer, BufferKind::Home);
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(app.active_buffer, BufferKind::Help);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(app.active_buffer, BufferKind::Home);
+
+        // q on Home quits cleanly
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn test_ctrl_c_quits_cleanly() {
+        let cfg = AppConfig::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(&cfg, tx);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.should_quit);
     }
 }

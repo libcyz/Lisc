@@ -31,7 +31,7 @@ impl MpvPlayer {
         event_tx: UnboundedSender<BackendEvent>,
     ) -> Self {
         let pid = std::process::id();
-        let socket_path = std::env::temp_dir().join(format!("musicfox-rs-mpv-{pid}.sock"));
+        let socket_path = std::env::temp_dir().join(format!("lisc-mpv-{pid}.sock"));
         Self {
             child: Mutex::new(None),
             socket_path,

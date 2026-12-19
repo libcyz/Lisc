@@ -13,6 +13,7 @@ pub struct Track {
     pub artist: String,
     pub album: String,
     pub duration_ms: u64,
+    pub audio_spec: Option<String>,
 }
 
 impl Track {
@@ -105,6 +106,16 @@ impl Quality {
         }
     }
 
+    pub fn default_spec_label(&self) -> &'static str {
+        match self {
+            Quality::Standard => "128k",
+            Quality::Higher => "320k",
+            Quality::Exhigh => "320k",
+            Quality::Lossless => "FLAC",
+            Quality::Hires => "Hi-Res",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "standard" => Some(Quality::Standard),
@@ -178,6 +189,7 @@ pub enum BackendEvent {
         tracks: Vec<Track>,
     },
     PlaybackStateChanged(PlaybackState),
+    AudioSpecUpdated(String),
     PlaybackProgress {
         position_secs: f64,
         duration_secs: Option<f64>,
