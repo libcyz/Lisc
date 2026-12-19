@@ -3,16 +3,18 @@ mod config;
 mod keymap;
 mod local;
 mod login_web;
+mod lyric;
 mod model;
 mod netease;
 mod player;
 mod stats;
 mod ui;
+mod visualizer;
 mod worker;
 
 use std::io;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyEventKind};
@@ -28,7 +30,7 @@ use crate::config::AppConfig;
 use crate::model::{BackendCmd, PlaybackState, Quality};
 use crate::netease::NeteaseClient;
 use crate::player::MpvPlayer;
-use crate::ui::App;
+use crate::ui::{App, BufferKind};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -85,6 +87,8 @@ fn run_tui(
 
     let mut app = App::new(config, cmd_tx);
     let mut needs_redraw = true;
+    let mut last_viz_tick = Instant::now();
+    const VIZ_FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 FPS only on Album view
 
     let loop_res = (|| -> Result<()> {
         while !app.should_quit {
@@ -97,14 +101,33 @@ fn run_tui(
                 needs_redraw = true;
             }
 
+            // Drive Tsoding FFT balls + pause gravity drop ONLY while in Album playing view
+            if app.active_buffer == BufferKind::Album {
+                let elapsed = last_viz_tick.elapsed();
+                if elapsed >= VIZ_FRAME_INTERVAL {
+                    let is_playing = app.playback_state == PlaybackState::Playing;
+                    if is_playing || app.musializer.has_motion() {
+                        app.musializer.update(elapsed.as_secs_f32(), is_playing);
+                        needs_redraw = true;
+                    }
+                    last_viz_tick = Instant::now();
+                }
+            }
+
             if needs_redraw {
                 terminal.draw(|f| ui::render(f, &mut app))?;
+                let viz_rect = app.kitty_viz_rect;
+                app.musializer.sync_kitty(terminal.backend_mut(), viz_rect);
                 let desired = app.kitty_placement;
                 app.avatar.sync_kitty(terminal.backend_mut(), desired);
                 needs_redraw = false;
             }
 
-            let poll_timeout = if app.playback_state == PlaybackState::Playing {
+            let poll_timeout = if app.active_buffer == BufferKind::Album
+                && (app.playback_state == PlaybackState::Playing || app.musializer.has_motion())
+            {
+                VIZ_FRAME_INTERVAL.saturating_sub(last_viz_tick.elapsed())
+            } else if app.playback_state == PlaybackState::Playing {
                 Duration::from_millis(120)
             } else {
                 Duration::from_millis(250)
@@ -129,6 +152,7 @@ fn run_tui(
                             }
                         }
                         app.avatar.invalidate_placement();
+                        app.musializer.invalidate_kitty();
                         needs_redraw = true;
                     }
                     _ => {}
@@ -138,7 +162,9 @@ fn run_tui(
         Ok(())
     })();
 
+    app.musializer.stop_capture();
     app.save_stats();
+    app.musializer.cleanup_kitty(terminal.backend_mut());
     app.avatar.cleanup_kitty(terminal.backend_mut());
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;

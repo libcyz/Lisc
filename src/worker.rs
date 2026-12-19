@@ -3,10 +3,12 @@ use std::sync::Arc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::Mutex;
 
+use std::io::Cursor;
+
 use crate::config::AppConfig;
-use crate::local::scan_local_path;
+use crate::local::{extract_local_cover_bytes, scan_local_path};
 use crate::login_web::{start_web_qr_login, WebLoginHandle};
-use crate::model::{BackendCmd, BackendEvent, PlaybackState, TrackSource};
+use crate::model::{BackendCmd, BackendEvent, CoverArt, PlaybackState, TrackSource};
 use crate::netease::NeteaseClient;
 use crate::player::MpvPlayer;
 
@@ -66,6 +68,9 @@ pub async fn run_worker(
                             });
                             if let Ok(playlists) = cl.user_playlists(uid).await {
                                 let _ = tx.send(BackendEvent::UserPlaylistsLoaded(playlists));
+                            }
+                            if let Ok(recent) = cl.recent_songs(100).await {
+                                let _ = tx.send(BackendEvent::RecentSongsLoaded(recent));
                             }
                         }
                         Ok(None) => {
@@ -307,6 +312,61 @@ pub async fn run_worker(
                 tokio::spawn(async move {
                     let _ = tx.send(BackendEvent::PlaybackStateChanged(PlaybackState::Loading));
                     let title = track.display_title();
+
+                    // Spawn async lyrics fetch off the UI thread (NetEase `/weapi/song/lyric` or local `.lrc`)
+                    let lyric_source = track.source.clone();
+                    let lyric_client = cl.clone();
+                    let lyric_tx = tx.clone();
+                    tokio::spawn(async move {
+                        let lines = match &lyric_source {
+                            TrackSource::Netease(song_id) => {
+                                lyric_client.song_lyric(*song_id).await.unwrap_or_default()
+                            }
+                            TrackSource::Local(path) => {
+                                let p = path.clone();
+                                tokio::task::spawn_blocking(move || crate::lyric::load_local_lrc(&p))
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_default()
+                            }
+                        };
+                        let _ = lyric_tx.send(BackendEvent::LyricsLoaded {
+                            source: lyric_source,
+                            lines,
+                        });
+                    });
+
+                    // Spawn async cover fetch + decode off the UI thread (reusing go-musicfox cover_url / lofty embedded art)
+                    let cover_source = track.source.clone();
+                    let cover_url = track.cover_url.clone();
+                    let cover_client = cl.clone();
+                    let cover_tx = tx.clone();
+                    tokio::spawn(async move {
+                        let raw_opt = match (&cover_source, cover_url) {
+                            (TrackSource::Netease(_), Some(url)) => {
+                                cover_client.fetch_image_bytes(&url).await.ok()
+                            }
+                            (TrackSource::Local(path), _) => {
+                                let p = path.clone();
+                                tokio::task::spawn_blocking(move || extract_local_cover_bytes(&p))
+                                    .await
+                                    .ok()
+                                    .flatten()
+                            }
+                            _ => None,
+                        };
+                        if let Some(raw_bytes) = raw_opt {
+                            if let Ok(Some(art)) = tokio::task::spawn_blocking(move || {
+                                decode_cover_art(cover_source, &raw_bytes)
+                            })
+                            .await
+                            {
+                                let _ = cover_tx.send(BackendEvent::CoverLoaded(art));
+                            }
+                        }
+                    });
+
                     let target = match track.source {
                         TrackSource::Local(path) => {
                             if let Some(spec) = track.audio_spec {
@@ -315,12 +375,14 @@ pub async fn run_worker(
                             path.to_string_lossy().into_owned()
                         }
                         TrackSource::Netease(song_id) => {
-                            let _ = tx.send(BackendEvent::Status(format!(
-                                "正在解析网易云音频 URL: {title} ..."
-                            )));
                             match cl.song_url(song_id, quality).await {
                                 Ok(resolved) => {
                                     let _ = tx.send(BackendEvent::AudioSpecUpdated(resolved.spec));
+                                    // Report play start asynchronously so NetEase cloud "最近播放" syncs
+                                    let rep_cl = cl.clone();
+                                    tokio::spawn(async move {
+                                        let _ = rep_cl.report_play_start(song_id).await;
+                                    });
                                     resolved.url
                                 }
                                 Err(e) => {
@@ -336,9 +398,18 @@ pub async fn run_worker(
                         let _ = tx.send(BackendEvent::TrackPlayError(format!(
                             "mpv 播放失败: {e}"
                         )));
-                    } else {
-                        let _ = tx.send(BackendEvent::Status(format!("正在通过 mpv 播放: {title}")));
                     }
+                });
+            }
+
+            BackendCmd::ReportPlayEnd {
+                song_id,
+                played_secs,
+                completed,
+            } => {
+                let cl = client.clone();
+                tokio::spawn(async move {
+                    let _ = cl.report_play_end(song_id, played_secs, completed).await;
                 });
             }
 
@@ -401,4 +472,27 @@ pub async fn run_worker(
             }
         }
     }
+}
+
+/// Decode cover JPEG/PNG/WebP into a compact 320x320 PNG (for Kitty Graphics Protocol)
+/// + 72x72 RGB pixel grid (for universal 24-bit half-block fallback).
+fn decode_cover_art(source: TrackSource, raw_bytes: &[u8]) -> Option<CoverArt> {
+    let img = image::load_from_memory(raw_bytes).ok()?;
+    let kitty_img = img.thumbnail(320, 320);
+    let mut png_bytes = Vec::new();
+    kitty_img
+        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .ok()?;
+
+    let small = img.thumbnail(72, 72).to_rgb8();
+    let (w, h) = small.dimensions();
+    let pixels = small.pixels().map(|p| (p[0], p[1], p[2])).collect();
+
+    Some(CoverArt {
+        source,
+        png_bytes,
+        width: w as usize,
+        height: h as usize,
+        pixels,
+    })
 }

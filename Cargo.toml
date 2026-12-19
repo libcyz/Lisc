@@ -12,6 +12,7 @@ cbc = { version = "0.1", features = ["alloc"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 crossterm = "0.28"
 hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 lofty = "0.22"
 num-bigint = "0.4"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }

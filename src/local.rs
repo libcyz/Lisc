@@ -64,6 +64,7 @@ fn read_track_metadata(path: PathBuf) -> Track {
                 album,
                 duration_ms,
                 audio_spec,
+                cover_url: None,
             };
         }
     }
@@ -80,7 +81,15 @@ fn read_track_metadata(path: PathBuf) -> Track {
         album: String::new(),
         duration_ms: 0,
         audio_spec: ext_spec,
+        cover_url: None,
     }
+}
+
+/// Extract embedded album cover bytes from a local audio file (MP3/FLAC/M4A/etc.) via `lofty`.
+pub fn extract_local_cover_bytes(path: &Path) -> Option<Vec<u8>> {
+    let tagged = Probe::open(path).ok()?.read().ok()?;
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
+    tag.pictures().first().map(|pic| pic.data().to_vec())
 }
 
 fn collect_audio_paths(root: &Path, out: &mut Vec<PathBuf>, depth: usize) {

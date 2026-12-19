@@ -474,6 +474,119 @@ impl NeteaseClient {
         Ok(ResolvedAudio { url, spec })
     }
 
+    /// Fetch synced LRC (and optional translation LRC) via `/weapi/song/lyric`.
+    pub async fn song_lyric(&self, song_id: i64) -> Result<Vec<crate::lyric::LyricLine>> {
+        let val = self
+            .post_weapi(
+                "https://music.163.com/weapi/song/lyric",
+                json!({
+                    "id": song_id.to_string(),
+                    "lv": "-1",
+                    "kv": "-1",
+                    "tv": "-1",
+                }),
+                true,
+                &[("os", "pc")],
+            )
+            .await?;
+
+        let lrc = val
+            .pointer("/lrc/lyric")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let tlyric = val
+            .pointer("/tlyric/lyric")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+
+        Ok(crate::lyric::parse_lrc(lrc, tlyric))
+    }
+
+    pub async fn fetch_image_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let resp = self
+            .http
+            .get(url)
+            .header(USER_AGENT, PC_UA)
+            .header(REFERER, "https://music.163.com/")
+            .send()
+            .await
+            .with_context(|| format!("cover fetch failed: {url}"))?;
+        let bytes = resp.bytes().await.context("failed to read cover bytes")?;
+        Ok(bytes.to_vec())
+    }
+
+    /// Report song start (`startplay`) to NetEase so cloud "最近播放" stays in sync.
+    pub async fn report_play_start(&self, song_id: i64) -> Result<()> {
+        let csrf = self
+            .cookies
+            .lock()
+            .unwrap()
+            .get("__csrf")
+            .unwrap_or_default();
+        let logs = json!([{
+            "action": "startplay",
+            "json": {
+                "id": song_id,
+                "type": "song",
+                "content": "",
+                "mainsite": "1",
+                "mainsiteWeb": "1",
+            }
+        }]);
+        let url = format!("https://clientlogusf.music.163.com/weapi/feedback/weblog?csrf_token={csrf}");
+        let _ = self
+            .post_weapi(
+                &url,
+                json!({
+                    "logs": logs.to_string(),
+                    "csrf_token": csrf,
+                }),
+                true,
+                &[("os", "pc")],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Report song end (`play`) to NetEase so cloud "最近播放" / 听歌记录 updates in real time.
+    pub async fn report_play_end(&self, song_id: i64, played_secs: u64, completed: bool) -> Result<()> {
+        let csrf = self
+            .cookies
+            .lock()
+            .unwrap()
+            .get("__csrf")
+            .unwrap_or_default();
+        let end_type = if completed { "playend" } else { "ui" };
+        let logs = json!([{
+            "action": "play",
+            "json": {
+                "type": "song",
+                "wifi": 0,
+                "download": 0,
+                "id": song_id,
+                "time": played_secs,
+                "end": end_type,
+                "source": "",
+                "mainsite": "1",
+                "mainsiteWeb": "1",
+                "content": "",
+            }
+        }]);
+        let url = format!("https://clientlogusf.music.163.com/weapi/feedback/weblog?csrf_token={csrf}");
+        let _ = self
+            .post_weapi(
+                &url,
+                json!({
+                    "logs": logs.to_string(),
+                    "csrf_token": csrf,
+                }),
+                true,
+                &[("os", "pc")],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// QR Login Step 1: obtain unikey + scannable NetEase QR URL.
     pub async fn qr_get_key(&self) -> Result<(String, String)> {
         let val = self
@@ -572,6 +685,24 @@ fn parse_short_song(item: &Value) -> Option<Track> {
         })
         .unwrap_or_default();
 
+    // Reuse go-musicfox cover URL rule: al.picUrl / album.picUrl + `?param=512y512`
+    let cover_url = item
+        .pointer("/al/picUrl")
+        .or_else(|| item.pointer("/album/picUrl"))
+        .or_else(|| item.get("picUrl"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let base = s.replace("http://", "https://");
+            if base.contains("param=") {
+                base
+            } else if base.contains('?') {
+                format!("{base}&param=512y512")
+            } else {
+                format!("{base}?param=512y512")
+            }
+        });
+
     Some(Track {
         source: TrackSource::Netease(id),
         name,
@@ -579,5 +710,6 @@ fn parse_short_song(item: &Value) -> Option<Track> {
         album,
         duration_ms,
         audio_spec: None,
+        cover_url,
     })
 }

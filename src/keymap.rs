@@ -39,6 +39,7 @@ pub enum CommandId {
 
     // Views & Sources
     GoHome,             // C-x h / M-x home
+    ShowAlbum,          // C-x v / M-x album
     ShowRecent,         // C-x r / M-x recent
     ShowQueue,          // M-x queue
     ShowPlaylists,      // M-x playlists
@@ -139,6 +140,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "home",
         doc: "返回极简主页 (*Home*)",
         default_keys: "C-x h",
+    },
+    CommandSpec {
+        id: CommandId::ShowAlbum,
+        name: "album",
+        doc: "播放模式：专辑封面 + Tsoding 发光波形球 (*Album*)",
+        default_keys: "v",
     },
     CommandSpec {
         id: CommandId::ShowRecent,
@@ -481,7 +488,9 @@ impl EmacsKeymap {
             ("M-m", CommandId::CyclePlayMode),
             ("M-a", CommandId::AppendToQueue),
             // Sources & Auth
+            ("v", CommandId::ShowAlbum),
             ("C-x h", CommandId::GoHome),
+            ("C-x v", CommandId::ShowAlbum),
             ("C-x r", CommandId::ShowRecent),
             ("C-x C-f", CommandId::OpenLocalDir),
             ("C-x s", CommandId::SearchNetease),
