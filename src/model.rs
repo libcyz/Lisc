@@ -14,6 +14,16 @@ pub struct Track {
     pub album: String,
     pub duration_ms: u64,
     pub audio_spec: Option<String>,
+    pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CoverArt {
+    pub source: TrackSource,
+    pub png_bytes: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<(u8, u8, u8)>,
 }
 
 impl Track {
@@ -63,6 +73,16 @@ impl PlayMode {
             PlayMode::SingleLoop => "single-loop",
             PlayMode::Shuffle => "shuffle",
             PlayMode::Ordered => "ordered",
+        }
+    }
+
+    /// 4-char fixed-width retro deck LED badge for the Home console.
+    pub fn badge(&self) -> &'static str {
+        match self {
+            PlayMode::ListLoop => "LOOP",
+            PlayMode::SingleLoop => "1-LP",
+            PlayMode::Shuffle => "SHUF",
+            PlayMode::Ordered => "SEQ ",
         }
     }
 
@@ -150,6 +170,7 @@ pub enum BackendCmd {
     SearchNetease { keyword: String },
     ScanLocalDir { path: PathBuf },
     PlayTrack { track: Track, quality: Quality },
+    ReportPlayEnd { song_id: i64, played_secs: u64, completed: bool },
     TogglePause,
     Stop,
     SeekRelative(f64),
@@ -190,6 +211,11 @@ pub enum BackendEvent {
     },
     PlaybackStateChanged(PlaybackState),
     AudioSpecUpdated(String),
+    CoverLoaded(CoverArt),
+    LyricsLoaded {
+        source: TrackSource,
+        lines: Vec<crate::lyric::LyricLine>,
+    },
     PlaybackProgress {
         position_secs: f64,
         duration_secs: Option<f64>,

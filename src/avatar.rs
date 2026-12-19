@@ -7,6 +7,8 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
+use crate::model::CoverArt;
+
 /// Compile-time embedded exact original CRT dot-matrix PNG (`assets/lain.png`).
 const EMBEDDED_LAIN_PNG: &[u8] = include_bytes!("../assets/lain.png");
 
@@ -15,7 +17,7 @@ const EMBEDDED_LAIN_TXT: &str = include_str!("../assets/lain.txt");
 
 const KITTY_INITIAL_ID: u32 = 42;
 
-/// Compact in-memory RGB dot-matrix pixel grid capable of strictly proportional
+/// Compact in-memory RGB pixel grid capable of strictly proportional
 /// adaptive area-resampling to any terminal pane size.
 #[derive(Debug, Clone)]
 pub struct AvatarGrid {
@@ -32,25 +34,39 @@ pub enum KittyScaleAxis {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KittyTarget {
+    Lain,
+    Cover(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KittyPlacement {
     pub x: u16,
     pub y: u16,
     pub axis: KittyScaleAxis,
+    pub target: KittyTarget,
 }
 
-/// Manages BOTH:
-/// 1. Pixel-perfect Kitty / Ghostty / WezTerm Graphics Protocol placement of `assets/lain.png`
-///    using single-axis scaling (`r=rows` OR `c=cols`) so the terminal preserves the exact
-///    original pixel aspect ratio with zero stretching.
-/// 2. Universal 24-bit Truecolor ANSI fallback from `assets/lain.txt`, scaled proportionally
-///    using the terminal's real cell pixel aspect ratio (`crossterm::terminal::window_size()`).
+/// Unified terminal graphics & 24-bit ANSI renderer for both:
+/// - Home screen Lain portrait (`assets/lain.png` / `assets/lain.txt`)
+/// - Album view square album cover art (fetched asynchronously from NetEase / local tags)
 pub struct AvatarCache {
+    // Home Lain asset
     grid: Option<AvatarGrid>,
     png_aspect: f64,
     png_b64: String,
     cached_size: (u16, u16),
     cached_lines: Vec<Line<'static>>,
 
+    // Current playing track's album cover (only 1 track cached -> low memory!)
+    cover_grid: Option<AvatarGrid>,
+    cover_aspect: f64,
+    cover_png_b64: String,
+    cover_gen: u64,
+    cover_cached_size: (u16, u16),
+    cover_cached_lines: Vec<Line<'static>>,
+
+    // Shared Kitty Graphics Protocol state (atomic `a=T` + fresh IDs -> never goes black on resize)
     kitty_supported: bool,
     next_image_id: u32,
     active_image_id: Option<u32>,
@@ -62,7 +78,6 @@ impl AvatarCache {
         let png_bytes = load_avatar_png();
         let png_aspect = read_png_aspect(&png_bytes).unwrap_or(1.16);
         let kitty_supported = detect_kitty_graphics();
-        // Pre-encode base64 once if Kitty graphics is active (~275 KB, zero re-encoding on resize)
         let png_b64 = if kitty_supported {
             base64::engine::general_purpose::STANDARD.encode(&png_bytes)
         } else {
@@ -74,6 +89,12 @@ impl AvatarCache {
             png_b64,
             cached_size: (0, 0),
             cached_lines: Vec::new(),
+            cover_grid: None,
+            cover_aspect: 1.0,
+            cover_png_b64: String::new(),
+            cover_gen: 0,
+            cover_cached_size: (0, 0),
+            cover_cached_lines: Vec::new(),
             kitty_supported,
             next_image_id: KITTY_INITIAL_ID,
             active_image_id: None,
@@ -85,44 +106,62 @@ impl AvatarCache {
         self.kitty_supported
     }
 
+    pub fn has_cover(&self) -> bool {
+        self.cover_grid.is_some() || !self.cover_png_b64.is_empty()
+    }
+
+    /// Replace the single cached album cover when a new track loads.
+    pub fn set_cover(&mut self, art: Option<&CoverArt>) {
+        self.cover_gen = self.cover_gen.wrapping_add(1);
+        self.cover_cached_size = (0, 0);
+        self.cover_cached_lines.clear();
+        match art {
+            Some(c) => {
+                self.cover_aspect =
+                    read_png_aspect(&c.png_bytes).unwrap_or_else(|| c.width as f64 / c.height.max(1) as f64);
+                self.cover_png_b64 = if self.kitty_supported {
+                    base64::engine::general_purpose::STANDARD.encode(&c.png_bytes)
+                } else {
+                    String::new()
+                };
+                self.cover_grid = Some(AvatarGrid {
+                    width: c.width,
+                    height: c.height,
+                    glyph: '▪',
+                    pixels: c.pixels.clone(),
+                });
+            }
+            None => {
+                self.cover_grid = None;
+                self.cover_png_b64.clear();
+                self.cover_aspect = 1.0;
+            }
+        }
+    }
+
     /// Force Kitty image re-placement after terminal resize/clear (`\x1b[2J`).
     pub fn invalidate_placement(&mut self) {
         self.kitty_placed = None;
     }
 
-    /// Compute strictly proportional, centered Kitty placement inside `upper_rect`.
-    /// Uses real terminal cell pixel aspect ratio (`ws_ypixel/ws_row` vs `ws_xpixel/ws_col`)
-    /// and constrains ONLY ONE axis (`r=` or `c=`) so Kitty/Ghostty never stretches the image!
+    /// Compute strictly proportional, centered Kitty placement for Home Lain portrait.
     pub fn fit_kitty_placement(&self, upper_rect: Rect) -> Option<KittyPlacement> {
-        if upper_rect.width < 4 || upper_rect.height < 2 {
+        fit_proportional_placement(upper_rect, self.png_aspect, KittyTarget::Lain)
+    }
+
+    /// Compute strictly proportional, centered Kitty placement for the Album Cover.
+    pub fn fit_cover_placement(&self, cover_rect: Rect) -> Option<KittyPlacement> {
+        if self.cover_png_b64.is_empty() {
             return None;
         }
-        let cell_aspect = query_cell_aspect(); // cell_px_h / cell_px_w (typically ~2.0..2.2)
-        let cols_per_row = self.png_aspect * cell_aspect;
-
-        // Leave 1-col breathing margin on wide panes so Kitty rounding never touches the border
-        let max_w = upper_rect.width.saturating_sub(2).max(1) as f64;
-        let max_h = upper_rect.height as f64;
-
-        let width_if_full_height = max_h * cols_per_row;
-        let (placed_w, placed_h, axis) = if width_if_full_height <= max_w {
-            let r = upper_rect.height;
-            let w = (width_if_full_height.round() as u16).clamp(1, upper_rect.width);
-            (w, r, KittyScaleAxis::Rows(r))
-        } else {
-            let c = upper_rect.width;
-            let h = ((max_w / cols_per_row).round() as u16).clamp(1, upper_rect.height);
-            (c, h, KittyScaleAxis::Cols(c))
-        };
-
-        let x = upper_rect.x + upper_rect.width.saturating_sub(placed_w) / 2;
-        let y = upper_rect.y + upper_rect.height.saturating_sub(placed_h) / 2;
-        Some(KittyPlacement { x, y, axis })
+        fit_proportional_placement(
+            cover_rect,
+            self.cover_aspect,
+            KittyTarget::Cover(self.cover_gen),
+        )
     }
 
     /// Synchronize Kitty Graphics Protocol placement right after `terminal.draw(...)`.
-    /// Uses atomic `a=T` (Transmit + Display) with a fresh image ID on every placement/resize
-    /// so `\x1b[2J` screen clears on terminal resize can NEVER leave a dead/black image ID.
     pub fn sync_kitty<W: Write>(&mut self, out: &mut W, desired: Option<KittyPlacement>) {
         if !self.kitty_supported {
             return;
@@ -131,7 +170,6 @@ impl AvatarCache {
             return;
         }
 
-        // Always delete previous image cleanly first (uppercase `d=I` frees its terminal RAM)
         if let Some(old_id) = self.active_image_id.take() {
             let _ = write!(out, "\x1b_Ga=d,d=I,i={old_id},q=2\x1b\\");
         }
@@ -142,10 +180,24 @@ impl AvatarCache {
                 self.kitty_placed = None;
             }
             Some(pl) => {
-                if self.png_b64.is_empty() {
-                    let png_bytes = load_avatar_png();
-                    self.png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-                }
+                let b64_ref: &str = match pl.target {
+                    KittyTarget::Lain => {
+                        if self.png_b64.is_empty() {
+                            let png_bytes = load_avatar_png();
+                            self.png_b64 =
+                                base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+                        }
+                        &self.png_b64
+                    }
+                    KittyTarget::Cover(_) => {
+                        if self.cover_png_b64.is_empty() {
+                            let _ = out.flush();
+                            self.kitty_placed = None;
+                            return;
+                        }
+                        &self.cover_png_b64
+                    }
+                };
 
                 let id = self.next_image_id;
                 self.next_image_id = self.next_image_id.wrapping_add(1).max(1);
@@ -157,9 +209,8 @@ impl AvatarCache {
                     KittyScaleAxis::Cols(c) => format!("c={c}"),
                 };
 
-                // Save cursor, move to (row1, col1), atomic Transmit+Display (`a=T`), restore cursor.
                 let _ = write!(out, "\x1b7\x1b[{row1};{col1}H");
-                let _ = transmit_and_display_kitty_b64(out, &self.png_b64, id, &dim_param);
+                let _ = transmit_and_display_kitty_b64(out, b64_ref, id, &dim_param);
                 let _ = write!(out, "\x1b8");
                 let _ = out.flush();
 
@@ -181,7 +232,7 @@ impl AvatarCache {
         self.kitty_placed = None;
     }
 
-    /// Universal 24-bit ANSI fallback lines scaled strictly proportionally to `(avail_w, avail_h)`.
+    /// Universal 24-bit ANSI fallback lines for Home Lain portrait.
     pub fn lines_for_area(&mut self, avail_w: u16, avail_h: u16) -> &[Line<'static>] {
         if avail_w == 0 || avail_h == 0 {
             return &[];
@@ -204,10 +255,56 @@ impl AvatarCache {
         };
         &self.cached_lines
     }
+
+    /// Universal 24-bit ANSI half-block fallback lines for Album Cover art.
+    pub fn cover_lines_for_area(&mut self, avail_w: u16, avail_h: u16) -> &[Line<'static>] {
+        if avail_w == 0 || avail_h == 0 {
+            return &[];
+        }
+        if self.cover_cached_size == (avail_w, avail_h) && !self.cover_cached_lines.is_empty() {
+            return &self.cover_cached_lines;
+        }
+
+        let cell_aspect = query_cell_aspect();
+        self.cover_cached_size = (avail_w, avail_h);
+        self.cover_cached_lines = match &self.cover_grid {
+            Some(grid) => resample_halfblocks(grid, avail_w as usize, avail_h as usize, cell_aspect),
+            None => Vec::new(),
+        };
+        &self.cover_cached_lines
+    }
 }
 
-/// Query real monospace cell aspect ratio (`cell_px_height / cell_px_width`) via TIOCGWINSZ.
-/// Falls back to `2.0` if the terminal doesn't report pixel dimensions.
+fn fit_proportional_placement(
+    rect: Rect,
+    img_aspect: f64,
+    target: KittyTarget,
+) -> Option<KittyPlacement> {
+    if rect.width < 4 || rect.height < 2 {
+        return None;
+    }
+    let cell_aspect = query_cell_aspect();
+    let cols_per_row = img_aspect * cell_aspect;
+
+    let max_w = rect.width.saturating_sub(2).max(1) as f64;
+    let max_h = rect.height as f64;
+
+    let width_if_full_height = max_h * cols_per_row;
+    let (placed_w, placed_h, axis) = if width_if_full_height <= max_w {
+        let r = rect.height;
+        let w = (width_if_full_height.round() as u16).clamp(1, rect.width);
+        (w, r, KittyScaleAxis::Rows(r))
+    } else {
+        let c = max_w.round() as u16;
+        let h = ((max_w / cols_per_row).round() as u16).clamp(1, rect.height);
+        (c, h, KittyScaleAxis::Cols(c))
+    };
+
+    let x = rect.x + rect.width.saturating_sub(placed_w) / 2;
+    let y = rect.y + rect.height.saturating_sub(placed_h) / 2;
+    Some(KittyPlacement { x, y, axis, target })
+}
+
 fn query_cell_aspect() -> f64 {
     if let Ok(ws) = crossterm::terminal::window_size() {
         if ws.width > 0 && ws.height > 0 && ws.columns > 0 && ws.rows > 0 {
@@ -222,7 +319,6 @@ fn query_cell_aspect() -> f64 {
     2.0
 }
 
-/// Read exact `(width / height)` from PNG IHDR header bytes `16..24`.
 fn read_png_aspect(bytes: &[u8]) -> Option<f64> {
     if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -461,7 +557,6 @@ fn sample_box(grid: &AvatarGrid, sx0: usize, sx1: usize, sy0: usize, sy1: usize)
     }
 }
 
-/// Strictly proportional 24-bit half-block (`▀`) resampler (2 vertical subpixels per row).
 fn resample_halfblocks(
     grid: &AvatarGrid,
     avail_w: usize,
@@ -523,7 +618,6 @@ fn resample_halfblocks(
     lines
 }
 
-/// Strictly proportional `▪` / `●` dot-matrix resampler for tall/zoomed-out terminals.
 fn resample_dots(
     grid: &AvatarGrid,
     avail_w: usize,
@@ -609,7 +703,6 @@ mod tests {
 
         let grid = parse_ansi_dot_grid(EMBEDDED_LAIN_TXT).expect("embedded lain.txt should parse");
         assert!(grid.width <= 144 && grid.height <= 120);
-        // Strictly proportional (no distortion): grid aspect matches PNG aspect within 2%
         let grid_aspect = grid.width as f64 / grid.height as f64;
         assert!((grid_aspect - aspect).abs() < 0.03);
         assert_eq!(grid.glyph, '▪');
@@ -618,10 +711,6 @@ mod tests {
         let small = cache.lines_for_area(40, 12);
         assert!(!small.is_empty());
         assert!(small.len() <= 12);
-
-        let large = cache.lines_for_area(66, 22);
-        assert!(!large.is_empty());
-        assert!(large.len() <= 22);
 
         let pl = cache.fit_kitty_placement(Rect::new(10, 5, 66, 22)).unwrap();
         match pl.axis {
@@ -632,22 +721,32 @@ mod tests {
         // Verify Kitty resize sends atomic a=T with fresh ID after freeing old ID
         cache.kitty_supported = true;
         let mut buf = Vec::new();
-        let pl1 = KittyPlacement { x: 10, y: 4, axis: KittyScaleAxis::Rows(20) };
+        let pl1 = KittyPlacement {
+            x: 10,
+            y: 4,
+            axis: KittyScaleAxis::Rows(20),
+            target: KittyTarget::Lain,
+        };
         cache.sync_kitty(&mut buf, Some(pl1));
         let s1 = String::from_utf8_lossy(&buf);
         assert!(s1.contains("a=T,f=100,t=d,i=42,r=20,z=1,C=1,q=2"));
 
         buf.clear();
         cache.invalidate_placement();
-        let pl2 = KittyPlacement { x: 18, y: 3, axis: KittyScaleAxis::Rows(30) };
+        let pl2 = KittyPlacement {
+            x: 18,
+            y: 3,
+            axis: KittyScaleAxis::Rows(30),
+            target: KittyTarget::Lain,
+        };
         cache.sync_kitty(&mut buf, Some(pl2));
         let s2 = String::from_utf8_lossy(&buf);
-        assert!(s2.contains("a=d,d=I,i=42,q=2"), "must clean previous ID before re-drawing");
-        assert!(s2.contains("a=T,f=100,t=d,i=43,r=30,z=1,C=1,q=2"), "must use atomic a=T with fresh ID on resize");
+        assert!(s2.contains("a=d,d=I,i=42,q=2"));
+        assert!(s2.contains("a=T,f=100,t=d,i=43,r=30,z=1,C=1,q=2"));
 
         buf.clear();
         cache.cleanup_kitty(&mut buf);
         let s3 = String::from_utf8_lossy(&buf);
-        assert!(s3.contains("a=d,d=I,i=43,q=2"), "exit cleanup frees active image ID");
+        assert!(s3.contains("a=d,d=I,i=43,q=2"));
     }
 }

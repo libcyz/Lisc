@@ -13,10 +13,12 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::avatar::{AvatarCache, KittyPlacement};
 use crate::config::{expand_tilde, AppConfig};
 use crate::keymap::{filter_commands, CommandId, CommandSpec, EmacsKeymap, KeyLookup};
+use crate::lyric::{active_line_index, LyricLine};
 use crate::model::{
     BackendCmd, BackendEvent, PlayMode, PlaybackState, Playlist, Quality, Track, UserProfile,
 };
 use crate::stats::ListenStats;
+use crate::visualizer::Musializer;
 
 // Unified Lisc Wired Console palette across Home and all sub-views
 const PURE_BLACK: Color = Color::Rgb(0, 0, 0);
@@ -32,6 +34,7 @@ const ERROR_ROSE: Color = Color::Rgb(224, 96, 112);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferKind {
     Home,
+    Album,
     Recent,
     Playlists,
     PlaylistTracks,
@@ -45,7 +48,8 @@ pub enum BufferKind {
 impl BufferKind {
     pub fn next_ring(&self) -> Self {
         match self {
-            BufferKind::Home => BufferKind::Recent,
+            BufferKind::Home => BufferKind::Album,
+            BufferKind::Album => BufferKind::Recent,
             BufferKind::Recent => BufferKind::Playlists,
             BufferKind::Playlists | BufferKind::PlaylistTracks => BufferKind::Local,
             BufferKind::Local => BufferKind::Queue,
@@ -92,10 +96,13 @@ pub struct App {
     pub cookie_path: PathBuf,
     pub web_login_url: Option<String>,
 
-    // Home screen adaptive dot-matrix avatar & listening stats
+    // Active view, adaptive graphics, Tsoding musializer & listening stats
     pub active_buffer: BufferKind,
+    pub prev_buffer: BufferKind,
     pub avatar: AvatarCache,
     pub kitty_placement: Option<KittyPlacement>,
+    pub kitty_viz_rect: Option<Rect>,
+    pub musializer: Musializer,
     pub stats: ListenStats,
 
     // Buffers data
@@ -118,6 +125,7 @@ pub struct App {
 
     // Playback state
     pub now_playing: Option<Track>,
+    pub lyrics: Vec<LyricLine>,
     pub current_audio_spec: Option<String>,
     pub playback_state: PlaybackState,
     pub position_secs: f64,
@@ -146,8 +154,11 @@ impl App {
             cookie_path: config.resolved_cookie_path(),
             web_login_url: None,
             active_buffer: BufferKind::Home,
+            prev_buffer: BufferKind::Home,
             avatar: AvatarCache::load(),
             kitty_placement: None,
+            kitty_viz_rect: None,
+            musializer: Musializer::new(),
             stats: ListenStats::load(),
             queue: Vec::new(),
             queue_playing_idx: None,
@@ -164,6 +175,7 @@ impl App {
             list_state,
             buffer_filter: String::new(),
             now_playing: None,
+            lyrics: Vec::new(),
             current_audio_spec: None,
             playback_state: PlaybackState::Stopped,
             position_secs: 0.0,
@@ -256,8 +268,8 @@ impl App {
                 self.recent_tracks = merge_recent(&self.session_recent, &remote);
                 if self.active_buffer == BufferKind::Recent {
                     self.reset_selection();
+                    self.set_echo(format!("最近播放 · {} 首", self.recent_tracks.len()), false);
                 }
-                self.set_echo(format!("最近播放 · {} 首", self.recent_tracks.len()), false);
             }
             BackendEvent::PlaylistTracksLoaded { title, tracks } => {
                 let count = tracks.len();
@@ -299,6 +311,27 @@ impl App {
             BackendEvent::AudioSpecUpdated(spec) => {
                 self.current_audio_spec = Some(spec);
             }
+            BackendEvent::CoverLoaded(art) => {
+                if self
+                    .now_playing
+                    .as_ref()
+                    .map(|t| t.source == art.source)
+                    .unwrap_or(false)
+                {
+                    self.avatar.set_cover(Some(&art));
+                    self.musializer.set_cover_palette(Some(&art.pixels));
+                }
+            }
+            BackendEvent::LyricsLoaded { source, lines } => {
+                if self
+                    .now_playing
+                    .as_ref()
+                    .map(|t| t.source == source)
+                    .unwrap_or(false)
+                {
+                    self.lyrics = lines;
+                }
+            }
             BackendEvent::PlaybackProgress {
                 position_secs,
                 duration_secs,
@@ -314,6 +347,7 @@ impl App {
                 self.volume = v;
             }
             BackendEvent::TrackEndedEof => {
+                self.report_current_track_end(true);
                 self.advance_track(true);
             }
             BackendEvent::TrackPlayError(err) => {
@@ -359,6 +393,10 @@ impl App {
                     self.execute_command(CommandId::ShowHelp);
                     return;
                 }
+                KeyCode::Char('m') => {
+                    self.execute_command(CommandId::CyclePlayMode);
+                    return;
+                }
                 KeyCode::Char('q') => {
                     self.execute_command(CommandId::Quit);
                     return;
@@ -367,14 +405,34 @@ impl App {
             }
         }
 
-        // 4. Quick minimalist back (`q` in non-Home buffers returns one level / Home)
+        // 4. Quick minimalist back (`q`), mode toggle (`m` in Album) & Emacs refresh (`g`) in sub-views
         if self.active_buffer != BufferKind::Home
             && self.keymap.pending_display().is_none()
             && ev.modifiers.is_empty()
-            && ev.code == KeyCode::Char('q')
         {
-            self.execute_command(CommandId::PreviousBuffer);
-            return;
+            if ev.code == KeyCode::Char('q') {
+                self.execute_command(CommandId::PreviousBuffer);
+                return;
+            }
+            if ev.code == KeyCode::Char('m') && self.active_buffer == BufferKind::Album {
+                self.execute_command(CommandId::CyclePlayMode);
+                return;
+            }
+            if ev.code == KeyCode::Char('g') {
+                match self.active_buffer {
+                    BufferKind::Recent => {
+                        let _ = self.cmd_tx.send(BackendCmd::FetchRecentSongs);
+                    }
+                    BufferKind::Playlists => {
+                        let _ = self.cmd_tx.send(BackendCmd::FetchUserPlaylists);
+                    }
+                    BufferKind::Daily => {
+                        let _ = self.cmd_tx.send(BackendCmd::FetchDailyRecommend);
+                    }
+                    _ => {}
+                }
+                return;
+            }
         }
 
         // 5. Feed key into Emacs keymap chord engine (includes Space, Ctrl-C, M-x, C-x ...)
@@ -630,17 +688,22 @@ impl App {
                 }
             }
             CommandId::Quit => {
+                self.musializer.stop_capture();
                 self.stats.save();
                 let _ = self.cmd_tx.send(BackendCmd::Shutdown);
                 self.should_quit = true;
             }
             CommandId::GoHome => self.switch_buffer(BufferKind::Home),
+            CommandId::ShowAlbum => {
+                if self.active_buffer != BufferKind::Album {
+                    self.switch_buffer(BufferKind::Album);
+                }
+            }
             CommandId::ShowRecent => {
                 self.switch_buffer(BufferKind::Recent);
                 self.recent_tracks = merge_recent(&self.session_recent, &self.recent_tracks);
-                if self.user.is_some() {
-                    let _ = self.cmd_tx.send(BackendCmd::FetchRecentSongs);
-                }
+                // Always fetch live from NetEase (cookie is already loaded at startup)
+                let _ = self.cmd_tx.send(BackendCmd::FetchRecentSongs);
             }
             CommandId::NextLine => self.move_selection(1),
             CommandId::PreviousLine => self.move_selection(-1),
@@ -674,6 +737,14 @@ impl App {
                 self.switch_buffer(next);
             }
             CommandId::PreviousBuffer => match self.active_buffer {
+                BufferKind::Album => {
+                    let back = if self.prev_buffer == BufferKind::Album {
+                        BufferKind::Home
+                    } else {
+                        self.prev_buffer
+                    };
+                    self.switch_buffer(back);
+                }
                 BufferKind::PlaylistTracks => self.switch_buffer(BufferKind::Playlists),
                 _ => self.switch_buffer(BufferKind::Home),
             },
@@ -791,6 +862,14 @@ impl App {
     }
 
     fn switch_buffer(&mut self, buf: BufferKind) {
+        if self.active_buffer != buf {
+            if buf == BufferKind::Album {
+                self.prev_buffer = self.active_buffer;
+                self.musializer.ensure_capture_started();
+            } else if self.active_buffer == BufferKind::Album {
+                self.musializer.stop_capture();
+            }
+        }
         self.active_buffer = buf;
         self.buffer_filter.clear();
         self.reset_selection();
@@ -846,13 +925,13 @@ impl App {
             BufferKind::Daily => Some(&self.daily_tracks),
             BufferKind::Search => Some(&self.search_tracks),
             BufferKind::Local => Some(&self.local_tracks),
-            BufferKind::Playlists | BufferKind::Home | BufferKind::Help => None,
+            BufferKind::Playlists | BufferKind::Home | BufferKind::Album | BufferKind::Help => None,
         }
     }
 
     fn current_visible_len(&self) -> usize {
         match self.active_buffer {
-            BufferKind::Home | BufferKind::Help => 0,
+            BufferKind::Home | BufferKind::Album | BufferKind::Help => 0,
             BufferKind::Playlists => {
                 self.filtered_playlist_indices().len()
                     + usize::from(self.has_local_playlist_entry())
@@ -876,7 +955,10 @@ impl App {
     }
 
     fn activate_selected(&mut self) {
-        if self.active_buffer == BufferKind::Home || self.active_buffer == BufferKind::Help {
+        if matches!(
+            self.active_buffer,
+            BufferKind::Home | BufferKind::Album | BufferKind::Help
+        ) {
             return;
         }
 
@@ -915,6 +997,8 @@ impl App {
             self.queue = tracks.to_vec();
             self.play_queue_index(real_idx);
         }
+        // Entering a song from any playlist/list automatically switches to Album playing mode!
+        self.switch_buffer(BufferKind::Album);
     }
 
     fn enqueue_selected(&mut self) {
@@ -933,14 +1017,33 @@ impl App {
         }
     }
 
+    fn report_current_track_end(&self, completed: bool) {
+        if let Some(prev) = &self.now_playing {
+            if let crate::model::TrackSource::Netease(song_id) = prev.source {
+                let played = self.position_secs.max(0.0).round() as u64;
+                if completed || played >= 5 {
+                    let _ = self.cmd_tx.send(BackendCmd::ReportPlayEnd {
+                        song_id,
+                        played_secs: played,
+                        completed,
+                    });
+                }
+            }
+        }
+    }
+
     fn play_queue_index(&mut self, idx: usize) {
         let Some(track) = self.queue.get(idx).cloned() else {
             return;
         };
+        self.report_current_track_end(false);
         self.queue_playing_idx = Some(idx);
         self.duration_secs = (track.duration_ms as f64) / 1000.0;
         self.position_secs = 0.0;
         self.current_audio_spec = track.audio_spec.clone();
+        self.avatar.set_cover(None);
+        self.musializer.set_cover_palette(None);
+        self.lyrics.clear();
         self.now_playing = Some(track.clone());
 
         self.session_recent.retain(|t| t.source != track.source);
@@ -999,6 +1102,7 @@ impl App {
     pub fn view_breadcrumb(&self) -> String {
         match self.active_buffer {
             BufferKind::Home => String::new(),
+            BufferKind::Album => "playing".to_string(),
             BufferKind::Recent => "recent".to_string(),
             BufferKind::Playlists => "playlist".to_string(),
             BufferKind::PlaylistTracks => format!("playlist / {}", self.active_playlist_title),
@@ -1027,6 +1131,26 @@ fn merge_recent(local_recent: &[Track], remote_recent: &[Track]) -> Vec<Track> {
 pub fn render(f: &mut Frame, app: &mut App) {
     let area = f.area();
     app.kitty_placement = None;
+    app.kitty_viz_rect = None;
+
+    if app.active_buffer == BufferKind::Album {
+        // On Kitty/Ghostty, leave cell backgrounds transparent (`Color::Reset`) so the
+        // full-bleed `z=-1` silky-smooth glowing orb field shines right behind the clock & title!
+        if !app.avatar.uses_kitty() {
+            f.render_widget(
+                Block::default().style(Style::default().bg(PURE_BLACK)),
+                area,
+            );
+        }
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(12), Constraint::Length(1)])
+            .split(area);
+
+        render_album_view(f, app, chunks[0]);
+        render_minibuffer(f, app, chunks[1], area);
+        return;
+    }
 
     // Unified pure #000000 backdrop across Home and all sub-views
     f.render_widget(
@@ -1081,10 +1205,10 @@ fn render_home_console(f: &mut Frame, app: &mut App, area: Rect) {
     let target_w = ((area.width as u32 * 56) / 100).clamp(68, 88) as u16;
     let card_w = target_w.min(area.width.saturating_sub(2)).max(20);
 
-    let tip_gap: u16 = if area.height >= 39 { 2 } else { 1 };
+    let tip_gap: u16 = if area.height >= 44 { 2 } else { 1 };
     let footer_h = tip_gap + 2; // gap + 2 tip lines
-    let max_card_h = area.height.saturating_sub(footer_h);
-    let target_h = ((area.height as u32 * 84) / 100).clamp(34, 42) as u16;
+    let max_card_h = area.height.saturating_sub(footer_h + 1);
+    let target_h = ((area.height as u32 * 82) / 100).clamp(32, 42) as u16;
     let card_h = target_h.min(max_card_h).max(11).min(area.height);
 
     let total_h = (card_h + footer_h).min(area.height);
@@ -1148,10 +1272,9 @@ fn render_home_console(f: &mut Frame, app: &mut App, area: Rect) {
         let tip1_rect = Rect::new(area.x, tip1_y, area.width, 1);
         let tip1 = Line::from(vec![
             Span::styled("· tip: ", Style::default().fg(CONSOLE_DIM).bg(PURE_BLACK)),
-            Span::styled("(lisc)", Style::default().fg(CARD_PURPLE).bg(PURE_BLACK)),
             Span::styled(
-                " connects the pulse to the sound stream.",
-                Style::default().fg(CONSOLE_DIM).bg(PURE_BLACK),
+                "\"There is no such thing as silence.\"",
+                Style::default().fg(CONSOLE_SOFT).bg(PURE_BLACK),
             ),
         ]);
         f.render_widget(Paragraph::new(tip1).alignment(Alignment::Center), tip1_rect);
@@ -1241,33 +1364,63 @@ fn render_console_pane(f: &mut Frame, app: &App, area: Rect) {
         );
     }
 
-    // Line 6: `[######] Music Listener {username}.node.1 is active.` (original username casing)
-    let status_tail = match &app.now_playing {
-        Some(t) if app.playback_state == PlaybackState::Playing => {
+    // Line 6: Idle `[######] Music Listener {username}.node.1 is active.`
+    //         Playing/Paused `[LOOP]` / `[1-LP]` / `[SHUF]` / `[SEQ ]` LED mode badge
+    let (badge_text, badge_style, status_tail) = match &app.now_playing {
+        Some(t) if app.playback_state == PlaybackState::Playing => (
+            app.play_mode.badge(),
+            green,
             format!(
                 "] ▶ {} ({}/{})",
                 t.display_title(),
                 format_mmss(app.position_secs),
                 format_mmss(app.duration_secs)
-            )
-        }
-        Some(t) if app.playback_state == PlaybackState::Paused => {
-            format!("] ⏸ {} (paused)", t.display_title())
-        }
-        _ => format!("] Music Listener {username}.node.1 is active."),
+            ),
+        ),
+        Some(t) if app.playback_state == PlaybackState::Paused => (
+            app.play_mode.badge(),
+            purple,
+            format!("] ⏸ {} (paused)", t.display_title()),
+        ),
+        Some(t) => (
+            app.play_mode.badge(),
+            purple,
+            format!("] … {}", t.display_title()),
+        ),
+        None => (
+            "######",
+            green,
+            format!("] Music Listener {username}.node.1 is active."),
+        ),
     };
 
-    let body_lines: Vec<Line> = vec![
+    let mut body_lines: Vec<Line> = vec![
         Line::from(Span::styled("BREATHING . LISTENING . LOOP", soft)),
         Line::from(""),
         Line::from(Span::styled(r#"(boot :audio "LISC-ENGINE v1.0.0")"#, light)),
         Line::from(Span::styled(";; STREAM-READY", purple)),
         Line::from(vec![
             Span::styled("[", light),
-            Span::styled("######", green),
+            Span::styled(badge_text, badge_style),
             Span::styled(status_tail, light),
         ]),
     ];
+
+    // Pure progress bar directly beneath the playing song line (progress bar only, no extra text)
+    if app.now_playing.is_some() {
+        let bar_w = area.width as usize;
+        let ratio = if app.duration_secs > 0.1 {
+            (app.position_secs / app.duration_secs).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let filled = ((ratio * bar_w as f64).round() as usize).min(bar_w);
+        let empty = bar_w.saturating_sub(filled);
+        body_lines.push(Line::from(vec![
+            Span::styled("━".repeat(filled), Style::default().fg(PHOSPHOR_GREEN).bg(PURE_BLACK)),
+            Span::styled("─".repeat(empty), Style::default().fg(SUB_DIVIDER).bg(PURE_BLACK)),
+        ]));
+    }
 
     let body_h = area.height.saturating_sub(2);
     if body_h > 0 {
@@ -1335,7 +1488,10 @@ fn render_subview_header(f: &mut Frame, app: &App, area: Rect) {
     );
 
     let hint_line = Line::from(Span::styled(
-        format!("{}   ·   q back · M-x cmd", app.display_audio_spec()),
+        format!(
+            "{}   ·   v playing · q back · M-x cmd",
+            app.display_audio_spec()
+        ),
         Style::default().fg(CONSOLE_DIM).bg(PURE_BLACK),
     ));
     f.render_widget(
@@ -1492,8 +1648,9 @@ fn render_help_view(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
+        help_row("v / C-x v", "全局快捷键：随时进入播放模式（专辑封面 + Tsoding 波形球）"),
         help_row("r / p / h", "主页快捷键直达：recent / playlist / help"),
-        help_row("Space", "播放 / 暂停        Ctrl-C / q (主页) 退出程序"),
+        help_row("Space", "播放 / 暂停（播放页暂停时波形球自然下落） · Ctrl-C / q 退出"),
         help_row("M-x / ESC x", "打开命令器（模糊匹配 · TAB 补全 · 支持直接带参如 M-x search 周杰伦）"),
         help_row("C-g", "取消当前前缀 / 退出 Minibuffer / 清除过滤"),
         help_row("C-n / C-p", "列表下移 / 上移    C-v / M-v 向下 / 向上翻页"),
@@ -1714,6 +1871,289 @@ fn render_minibuffer(f: &mut Frame, app: &App, echo_area: Rect, full_area: Rect)
     }
 }
 
+/// Tsoding `sowon2` + `musializer` Album & Glowing Balls Visualizer view:
+/// - Top bar: quiet status & mode hints
+/// - Top-Left: big 5-line block-digit elapsed clock (`MM:SS`) + subtle progress bar
+/// - Top-Right: proportional Album Cover Art (Kitty Graphics or 24-bit `▀` fallback)
+///              + `♪ Song - Artist ♪` centered underneath
+/// - Bottom half (full width): Tsoding's glowing golden balls-on-stems FFT canvas
+fn render_album_view(f: &mut Frame, app: &mut App, area: Rect) {
+    if area.width < 20 || area.height < 12 {
+        return;
+    }
+
+    let use_kitty = app.avatar.uses_kitty();
+    let text_bg = if use_kitty { Color::Reset } else { PURE_BLACK };
+
+    // 1. Quiet 1-line top bar
+    let top_rect = Rect::new(area.x + 2, area.y, area.width.saturating_sub(4), 1);
+    let user_prefix = app
+        .user
+        .as_ref()
+        .map(|u| format!("{}  ·  ", u.nickname))
+        .unwrap_or_default();
+    let left_top = Line::from(vec![
+        Span::styled(user_prefix, Style::default().fg(CONSOLE_DIM).bg(text_bg)),
+        Span::styled(
+            "playing",
+            Style::default()
+                .fg(CARD_PURPLE)
+                .bg(text_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(left_top), top_rect);
+
+    let badge_color = if app.playback_state == PlaybackState::Playing {
+        PHOSPHOR_GREEN
+    } else {
+        CARD_PURPLE
+    };
+    let right_top = Line::from(vec![
+        Span::styled("[", Style::default().fg(CONSOLE_DIM).bg(text_bg)),
+        Span::styled(app.play_mode.badge(), Style::default().fg(badge_color).bg(text_bg)),
+        Span::styled(
+            format!(
+                "]  ·  VOL {}%  ·  {}  ·  q back",
+                app.volume,
+                app.display_audio_spec()
+            ),
+            Style::default().fg(CONSOLE_DIM).bg(text_bg),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(right_top).alignment(Alignment::Right), top_rect);
+
+    // 2. Full-bleed background canvas on Kitty (`z=-1` floating orbs behind clock & title!)
+    let body = Rect::new(
+        area.x,
+        area.y + 1,
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    if use_kitty {
+        app.kitty_viz_rect = Some(body);
+    }
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(body);
+
+    let upper = sections[0];
+    let lower = sections[1];
+
+    // 2a. Upper split: Left (Live Synced Lyrics) | Right (Album Cover + `♪ Song - Artist ♪` + Single Progress Bar)
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(upper);
+
+    render_lyrics_pane(f, app, cols[0], text_bg);
+    render_album_cover_pane(f, app, cols[1], text_bg);
+
+    // 2b. Non-Kitty fallback: 24-bit half-block canvas in lower half
+    if !use_kitty {
+        let viz_area = Rect::new(
+            lower.x + 1,
+            lower.y,
+            lower.width.saturating_sub(2),
+            lower.height,
+        );
+        app.musializer
+            .render_fallback_halfblocks(viz_area, f.buffer_mut());
+    }
+}
+
+/// Live time-synced scrolling lyrics pane (replaces duplicate clock on the left of Album view).
+fn render_lyrics_pane(f: &mut Frame, app: &App, area: Rect, text_bg: Color) {
+    if area.width < 12 || area.height < 4 {
+        return;
+    }
+
+    let pad_x = 3u16.min(area.width / 6);
+    let inner = Rect::new(
+        area.x + pad_x,
+        area.y + 1,
+        area.width.saturating_sub(pad_x * 2),
+        area.height.saturating_sub(2),
+    );
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    if app.lyrics.is_empty() {
+        let msg = if app.now_playing.is_none() {
+            "♪ 暂无播放曲目 ♪"
+        } else {
+            "♪ 纯音乐 / 暂无歌词 ♪"
+        };
+        let cy = inner.y + inner.height / 2;
+        f.render_widget(
+            Paragraph::new(Span::styled(msg, Style::default().fg(CONSOLE_DIM).bg(text_bg)))
+                .alignment(Alignment::Center),
+            Rect::new(inner.x, cy, inner.width, 1),
+        );
+        return;
+    }
+
+    let active_idx = active_line_index(&app.lyrics, app.position_secs).unwrap_or(0);
+    // Strictly cap visible lyrics to a sleek 5-line centered window (2 above + active + 2 below)
+    let has_active_trans = app.lyrics[active_idx].trans.is_some();
+    let max_rows = (inner.height as usize).min(if has_active_trans { 6 } else { 5 });
+    let slots_above = 2usize.min(max_rows / 2);
+    let start_idx = active_idx.saturating_sub(slots_above);
+
+    let mut rendered: Vec<Line> = Vec::with_capacity(max_rows);
+    let mut i = start_idx;
+    while i < app.lyrics.len() && rendered.len() < max_rows {
+        let line = &app.lyrics[i];
+        let dist = i.abs_diff(active_idx);
+        let style = match dist {
+            0 => Style::default()
+                .fg(Color::Rgb(245, 248, 255))
+                .bg(text_bg)
+                .add_modifier(Modifier::BOLD),
+            1 => Style::default()
+                .fg(Color::Rgb(162, 168, 182))
+                .bg(text_bg),
+            2 => Style::default()
+                .fg(Color::Rgb(116, 122, 136))
+                .bg(text_bg),
+            _ => Style::default()
+                .fg(Color::Rgb(78, 84, 96))
+                .bg(text_bg),
+        };
+        rendered.push(Line::from(Span::styled(line.text.as_str(), style)));
+
+        if dist == 0 && has_active_trans && rendered.len() < max_rows {
+            if let Some(tr) = &line.trans {
+                rendered.push(Line::from(Span::styled(
+                    tr.as_str(),
+                    Style::default()
+                        .fg(Color::Rgb(142, 198, 214))
+                        .bg(text_bg),
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    let rh = (rendered.len() as u16).min(inner.height);
+    let oy = inner.height.saturating_sub(rh) / 2;
+    f.render_widget(
+        Paragraph::new(rendered).alignment(Alignment::Center),
+        Rect::new(inner.x, inner.y + oy, inner.width, rh),
+    );
+}
+
+fn render_album_cover_pane(f: &mut Frame, app: &mut App, area: Rect, text_bg: Color) {
+    if area.width < 10 || area.height < 6 {
+        return;
+    }
+
+    let footer_rows: u16 = 3;
+    let cover_box_h = area.height.saturating_sub(footer_rows + 1).max(3);
+    let cover_rect = Rect::new(
+        area.x + 2,
+        area.y + 1,
+        area.width.saturating_sub(4),
+        cover_box_h,
+    );
+
+    if app.avatar.has_cover() {
+        if app.avatar.uses_kitty() && app.minibuffer == MinibufferMode::Inactive {
+            app.kitty_placement = app.avatar.fit_cover_placement(cover_rect);
+        } else {
+            let lines = app
+                .avatar
+                .cover_lines_for_area(cover_rect.width, cover_rect.height);
+            if !lines.is_empty() {
+                let rh = (lines.len() as u16).min(cover_rect.height);
+                let oy = cover_rect.height.saturating_sub(rh) / 2;
+                let target = Rect::new(cover_rect.x, cover_rect.y + oy, cover_rect.width, rh);
+                f.render_widget(
+                    Paragraph::new(lines.to_vec()).alignment(Alignment::Center),
+                    target,
+                );
+            }
+        }
+    } else {
+        let box_h = cover_rect.height.min(9);
+        let box_w = (box_h * 2).min(cover_rect.width);
+        let bx = cover_rect.x + cover_rect.width.saturating_sub(box_w) / 2;
+        let by = cover_rect.y + cover_rect.height.saturating_sub(box_h) / 2;
+        let ph_rect = Rect::new(bx, by, box_w, box_h);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Plain)
+            .border_style(Style::default().fg(SUB_DIVIDER).bg(text_bg));
+        f.render_widget(block, ph_rect);
+        let note_y = by + box_h / 2;
+        f.render_widget(
+            Paragraph::new(Span::styled("♪", Style::default().fg(CARD_PURPLE).bg(text_bg)))
+                .alignment(Alignment::Center),
+            Rect::new(bx + 1, note_y, box_w.saturating_sub(2), 1),
+        );
+    }
+
+    // Track title directly under cover art: `♪ {Song} - {Artist} ♪`
+    let title_y = cover_rect.y + cover_rect.height + 1;
+    if title_y < area.y + area.height {
+        let title_text = match &app.now_playing {
+            Some(t) => format!("♪ {} ♪", t.display_title()),
+            None => "♪ No track playing (r: recent · p: playlist) ♪".to_string(),
+        };
+        let line = Line::from(Span::styled(
+            title_text,
+            Style::default()
+                .fg(Color::Rgb(230, 228, 222))
+                .bg(text_bg),
+        ));
+        f.render_widget(
+            Paragraph::new(line).alignment(Alignment::Center),
+            Rect::new(area.x + 1, title_y, area.width.saturating_sub(2), 1),
+        );
+    }
+
+    // Single progress bar + compact `00:01/03:26` directly under the album cover & song title
+    let bar_y = title_y + 1;
+    if bar_y < area.y + area.height && app.now_playing.is_some() {
+        let time_label = format!(
+            "{}/{}",
+            format_mmss(app.position_secs),
+            format_mmss(app.duration_secs)
+        );
+        let bar_w = area
+            .width
+            .saturating_sub((time_label.len() + 8) as u16)
+            .clamp(8, 28) as usize;
+        let ratio = if app.duration_secs > 0.1 {
+            (app.position_secs / app.duration_secs).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let filled = ((ratio * bar_w as f64).round() as usize).min(bar_w);
+        let empty = bar_w.saturating_sub(filled);
+        let state_color = if app.playback_state == PlaybackState::Playing {
+            PHOSPHOR_GREEN
+        } else {
+            CARD_PURPLE
+        };
+        let bar_line = Line::from(vec![
+            Span::styled("━".repeat(filled), Style::default().fg(state_color).bg(text_bg)),
+            Span::styled("─".repeat(empty), Style::default().fg(SUB_DIVIDER).bg(text_bg)),
+            Span::styled(
+                format!("  {time_label}"),
+                Style::default().fg(CONSOLE_SOFT).bg(text_bg),
+            ),
+        ]);
+        f.render_widget(
+            Paragraph::new(bar_line).alignment(Alignment::Center),
+            Rect::new(area.x + 1, bar_y, area.width.saturating_sub(2), 1),
+        );
+    }
+}
+
 fn format_mmss(secs: f64) -> String {
     let total = secs.max(0.0).round() as u64;
     let m = total / 60;
@@ -1778,8 +2218,42 @@ mod tests {
         assert!(view.contains("Space: play/pause   Ctrl-C: quit"));
 
         // Bottom outer hints
-        assert!(view.contains("· tip: (lisc) connects the pulse to the sound stream."));
+        assert!(view.contains("· tip: \"There is no such thing as silence.\""));
         assert!(view.contains("PRESS SPACE TO START LISTENING"));
+
+        // When playing on Home, a pure progress bar appears directly below the song line
+        app.now_playing = Some(Track {
+            source: crate::model::TrackSource::Netease(1),
+            name: "Milan".to_string(),
+            artist: "Jay".to_string(),
+            album: String::new(),
+            duration_ms: 200_000,
+            audio_spec: None,
+            cover_url: None,
+        });
+        app.playback_state = PlaybackState::Playing;
+        app.duration_secs = 200.0;
+        app.position_secs = 50.0;
+        let playing_view = render_to_string(&mut app, 100, 42);
+        assert!(playing_view.contains("[LOOP] ▶ Milan - Jay"));
+        assert!(playing_view.contains("━"));
+        assert!(playing_view.contains("─"));
+
+        // Cycle through all Scheme B badges via `m` on Home
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(render_to_string(&mut app, 100, 42).contains("[1-LP]"));
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(render_to_string(&mut app, 100, 42).contains("[SHUF]"));
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(render_to_string(&mut app, 100, 42).contains("[SEQ ]"));
+
+        // Global `v` enters Album / sowon2 playing view from anywhere; `q` returns to previous buffer
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert_eq!(app.active_buffer, BufferKind::Album);
+        let album_view = render_to_string(&mut app, 100, 36);
+        assert!(album_view.contains("♪ Milan - Jay ♪"));
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(app.active_buffer, BufferKind::Home);
 
         // Old Home elements removed
         assert!(!view.contains("Happy listening,"));
