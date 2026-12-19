@@ -1,8 +1,8 @@
+mod avatar;
 mod config;
 mod keymap;
 mod local;
 mod login_web;
-mod logo;
 mod model;
 mod netease;
 mod player;
@@ -25,7 +25,7 @@ use ratatui::Terminal;
 use tokio::sync::mpsc;
 
 use crate::config::AppConfig;
-use crate::model::{BackendCmd, Quality};
+use crate::model::{BackendCmd, PlaybackState, Quality};
 use crate::netease::NeteaseClient;
 use crate::player::MpvPlayer;
 use crate::ui::App;
@@ -33,8 +33,8 @@ use crate::ui::App;
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
-    // Build a compact 2-worker Tokio runtime for background network / mpv IPC / disk I/O
-    // so the UI main thread stays 100% non-blocking while memory overhead remains minimal.
+    // Compact 2-worker Tokio runtime for background network / mpv IPC / disk I/O
+    // so the UI main thread stays 100% non-blocking with minimal memory overhead.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -84,21 +84,54 @@ fn run_tui(
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(config, cmd_tx);
+    let mut needs_redraw = true;
 
     let loop_res = (|| -> Result<()> {
         while !app.should_quit {
             while let Ok(ev) = event_rx.try_recv() {
                 app.handle_backend_event(ev);
+                needs_redraw = true;
             }
 
-            app.tick();
-            terminal.draw(|f| ui::render(f, &mut app))?;
+            if app.tick_timers() {
+                needs_redraw = true;
+            }
 
-            if event::poll(Duration::from_millis(80))? {
-                if let Event::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press {
+            if needs_redraw {
+                terminal.draw(|f| ui::render(f, &mut app))?;
+                let desired = app.kitty_placement;
+                app.avatar.sync_kitty(terminal.backend_mut(), desired);
+                needs_redraw = false;
+            }
+
+            let poll_timeout = if app.playback_state == PlaybackState::Playing {
+                Duration::from_millis(120)
+            } else {
+                Duration::from_millis(250)
+            };
+
+            if event::poll(poll_timeout)? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
                         app.handle_key_event(key);
+                        needs_redraw = true;
                     }
+                    Event::Resize(_, _) => {
+                        // Drain burst of consecutive Resize events so dragging the window edge stays crisp
+                        while event::poll(Duration::from_millis(15))? {
+                            match event::read()? {
+                                Event::Resize(_, _) => continue,
+                                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                                    app.handle_key_event(key);
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        app.avatar.invalidate_placement();
+                        needs_redraw = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -106,6 +139,7 @@ fn run_tui(
     })();
 
     app.save_stats();
+    app.avatar.cleanup_kitty(terminal.backend_mut());
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
@@ -114,10 +148,10 @@ fn run_tui(
 
 fn print_cli_help() {
     println!(
-        "musicfox-rs — 极简低内存 Emacs 风格网易云 + 本地终端播放器 (mpv IPC)\n\n\
+        "Lisc — 极简低内存 Emacs 风格网易云 + 本地终端播放器 (mpv IPC)\n\n\
          用法:\n\
-           musicfox-rs [LOCAL_DIR_OR_FILE]\n\
-           musicfox-rs --probe        验证 go-musicfox Cookie 复用、最近播放、二维码登录接口及 mpv IPC\n\n\
+           lisc [LOCAL_DIR_OR_FILE]\n\
+           lisc --probe        验证 go-musicfox Cookie 复用、最近播放、二维码登录接口及 mpv IPC\n\n\
          默认配置文件: {}\n\
          默认共享登录态: ~/.local/share/go-musicfox/cookie",
         AppConfig::config_file_path().display()
@@ -132,18 +166,32 @@ async fn run_probe() -> Result<()> {
     let client = NeteaseClient::new(cookie_path)?;
     match client.account_info().await {
         Ok(Some(user)) => {
-            println!("  OK: Reused go-musicfox session -> nickname='{}', uid={}", user.nickname, user.uid);
+            println!(
+                "  OK: Reused go-musicfox session -> nickname='{}', uid={}",
+                user.nickname, user.uid
+            );
             match client.user_playlists(user.uid).await {
                 Ok(pls) => {
                     println!("  OK: Fetched {} user playlists", pls.len());
                     if let Some(first) = pls.first() {
                         if let Ok(tracks) = client.playlist_tracks(first.id).await {
-                            println!("  OK: First playlist '{}' has {} loaded tracks", first.name, tracks.len());
+                            println!(
+                                "  OK: First playlist '{}' has {} loaded tracks",
+                                first.name,
+                                tracks.len()
+                            );
                             if let Some(t) = tracks.first() {
                                 if let model::TrackSource::Netease(id) = t.source {
                                     match client.song_url(id, Quality::Higher).await {
-                                        Ok(u) => println!("  OK: Resolved audio URL for '{}' ({} chars)", t.name, u.len()),
-                                        Err(e) => println!("  WARN: song_url failed for '{}': {e}", t.name),
+                                        Ok(res) => println!(
+                                            "  OK: Resolved audio URL for '{}' ({} chars, spec={})",
+                                            t.name,
+                                            res.url.len(),
+                                            res.spec
+                                        ),
+                                        Err(e) => {
+                                            println!("  WARN: song_url failed for '{}': {e}", t.name)
+                                        }
                                     }
                                 }
                             }
@@ -165,7 +213,11 @@ async fn run_probe() -> Result<()> {
     println!("[3/5] Testing NetEase QR login endpoints (unikey + poll) with rustls...");
     match client.qr_get_key().await {
         Ok((unikey, qr_url)) => {
-            println!("  OK: qr_get_key succeeded! unikey={}..., url_len={}", &unikey[..unikey.len().min(12)], qr_url.len());
+            println!(
+                "  OK: qr_get_key succeeded! unikey={}..., url_len={}",
+                &unikey[..unikey.len().min(12)],
+                qr_url.len()
+            );
             match client.qr_check_status(&unikey).await {
                 Ok(status) => println!("  OK: qr_check_status succeeded! status={status:?}"),
                 Err(e) => println!("  FAIL: qr_check_status error: {e}"),

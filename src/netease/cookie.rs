@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn test_juju_cookiejar_roundtrip_and_set_cookie_merge() {
         let tmp = std::env::temp_dir().join(format!(
-            "musicfox-rs-cookie-test-{}.json",
+            "lisc-cookie-test-{}.json",
             std::process::id()
         ));
         let _ = fs::remove_file(&tmp);

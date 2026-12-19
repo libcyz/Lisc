@@ -44,13 +44,13 @@ impl AppConfig {
     pub fn config_file_path() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("musicfox-rs").join("config.toml");
+                return PathBuf::from(xdg).join("lisc").join("config.toml");
             }
         }
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         PathBuf::from(home)
             .join(".config")
-            .join("musicfox-rs")
+            .join("lisc")
             .join("config.toml")
     }
 

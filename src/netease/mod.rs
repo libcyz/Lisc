@@ -16,6 +16,12 @@ use crypto::{generate_chain_id, generate_sdevice_id, weapi_encrypt};
 const PC_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone)]
+pub struct ResolvedAudio {
+    pub url: String,
+    pub spec: String,
+}
+
+#[derive(Debug, Clone)]
 pub enum QrPollStatus {
     Expired,
     WaitingScan,
@@ -412,7 +418,7 @@ impl NeteaseClient {
         Ok(out)
     }
 
-    pub async fn song_url(&self, song_id: i64, quality: Quality) -> Result<String> {
+    pub async fn song_url(&self, song_id: i64, quality: Quality) -> Result<ResolvedAudio> {
         let val = self
             .post_weapi(
                 "https://music.163.com/weapi/song/enhance/player/url/v1",
@@ -430,15 +436,42 @@ impl NeteaseClient {
         if code != 200 {
             return Err(anyhow!("song/url/v1 returned code {code}"));
         }
-        let url = val
-            .pointer("/data/0/url")
+        let entry = val.pointer("/data/0");
+        let url = entry
+            .and_then(|d| d.get("url"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
         if url.is_empty() {
             return Err(anyhow!("无可用播放链接（可能需要 VIP 或版权受限）"));
         }
-        Ok(url)
+
+        let audio_type = entry
+            .and_then(|d| d.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let level = entry
+            .and_then(|d| d.get("level"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let br = entry
+            .and_then(|d| d.get("br"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+
+        let spec = if level.eq_ignore_ascii_case("hires") {
+            "Hi-Res".to_string()
+        } else if audio_type.eq_ignore_ascii_case("flac")
+            || level.eq_ignore_ascii_case("lossless")
+        {
+            "FLAC".to_string()
+        } else if br >= 1000 {
+            format!("{}k", br / 1000)
+        } else {
+            quality.default_spec_label().to_string()
+        };
+
+        Ok(ResolvedAudio { url, spec })
     }
 
     /// QR Login Step 1: obtain unikey + scannable NetEase QR URL.
@@ -545,5 +578,6 @@ fn parse_short_song(item: &Value) -> Option<Track> {
         artist,
         album,
         duration_ms,
+        audio_spec: None,
     })
 }

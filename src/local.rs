@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
+use lofty::file::FileType;
 use lofty::prelude::{Accessor, AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
 
@@ -27,7 +28,23 @@ fn read_track_metadata(path: PathBuf) -> Track {
 
     if let Ok(probe) = Probe::open(&path) {
         if let Ok(tagged) = probe.read() {
-            let duration_ms = tagged.properties().duration().as_millis() as u64;
+            let props = tagged.properties();
+            let duration_ms = props.duration().as_millis() as u64;
+            let audio_spec = match tagged.file_type() {
+                FileType::Flac => Some("FLAC".to_string()),
+                FileType::Wav => Some("WAV".to_string()),
+                FileType::Opus => Some("OPUS".to_string()),
+                FileType::Aiff => Some("AIFF".to_string()),
+                _ => props
+                    .audio_bitrate()
+                    .filter(|&br| br > 0)
+                    .map(|br| format!("{br}k"))
+                    .or_else(|| {
+                        path.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|ext| ext.to_ascii_uppercase())
+                    }),
+            };
             let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
             let name = tag
                 .and_then(|t| t.title().map(|s| s.into_owned()))
@@ -46,9 +63,15 @@ fn read_track_metadata(path: PathBuf) -> Track {
                 artist,
                 album,
                 duration_ms,
+                audio_spec,
             };
         }
     }
+
+    let ext_spec = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| ext.to_ascii_uppercase());
 
     Track {
         source: TrackSource::Local(path),
@@ -56,6 +79,7 @@ fn read_track_metadata(path: PathBuf) -> Track {
         artist: String::new(),
         album: String::new(),
         duration_ms: 0,
+        audio_spec: ext_spec,
     }
 }
 
@@ -112,7 +136,7 @@ mod tests {
     #[tokio::test]
     async fn test_scan_local_dir_with_wav() {
         let dir = std::env::temp_dir().join(format!(
-            "musicfox-rs-local-test-{}",
+            "lisc-local-test-{}",
             std::process::id()
         ));
         let _ = fs::create_dir_all(&dir);

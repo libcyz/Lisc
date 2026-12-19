@@ -2,16 +2,25 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use chrono::Local;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PersistedStats {
+    #[serde(default)]
+    today_date: String,
+    #[serde(default)]
+    today_secs: u64,
+    #[serde(default)]
     total_listen_secs: u64,
 }
 
-/// Lightweight listening-time tracker persisted at `$XDG_DATA_HOME/musicfox-rs/stats.toml`.
+/// Lightweight daily listening-time tracker (`Today HH:MM:SS`)
+/// persisted at `$XDG_DATA_HOME/lisc/stats.toml`.
 pub struct ListenStats {
     path: PathBuf,
+    today_date: String,
+    today_secs: u64,
     total_secs: u64,
     accum_millis: u64,
     last_tick: Option<Instant>,
@@ -21,48 +30,73 @@ pub struct ListenStats {
 impl ListenStats {
     pub fn load() -> Self {
         let path = Self::default_path();
-        let total_secs = fs::read_to_string(&path)
+        let current_day = Self::current_day_str();
+        let persisted = fs::read_to_string(&path)
             .ok()
             .and_then(|s| toml::from_str::<PersistedStats>(&s).ok())
-            .map(|p| p.total_secs_safe())
-            .unwrap_or(0);
+            .unwrap_or_default();
+
+        let today_secs = if persisted.today_date == current_day {
+            persisted.today_secs
+        } else {
+            0
+        };
 
         Self {
             path,
-            total_secs,
+            today_date: current_day,
+            today_secs,
+            total_secs: persisted.total_listen_secs,
             accum_millis: 0,
             last_tick: None,
             dirty_secs: 0,
         }
     }
 
+    fn current_day_str() -> String {
+        Local::now().format("%Y-%m-%d").to_string()
+    }
+
     fn default_path() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("musicfox-rs").join("stats.toml");
+                return PathBuf::from(xdg).join("lisc").join("stats.toml");
             }
         }
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         PathBuf::from(home)
             .join(".local")
             .join("share")
-            .join("musicfox-rs")
+            .join("lisc")
             .join("stats.toml")
     }
 
-    pub fn tick(&mut self, is_playing: bool) {
+    /// Advances today's cumulative listening timer when actively playing.
+    /// Returns `true` if the displayed second changed.
+    pub fn tick(&mut self, is_playing: bool) -> bool {
         let now = Instant::now();
+        let mut changed = false;
+
+        // Roll over cleanly at midnight
+        let day = Self::current_day_str();
+        if day != self.today_date {
+            self.today_date = day;
+            self.today_secs = 0;
+            changed = true;
+        }
+
         if is_playing {
             if let Some(prev) = self.last_tick {
                 let dt_ms = now.saturating_duration_since(prev).as_millis() as u64;
-                // Guard against suspend/resume jumps
                 if dt_ms < 5_000 {
                     self.accum_millis += dt_ms;
                     if self.accum_millis >= 1_000 {
                         let add = self.accum_millis / 1_000;
                         self.accum_millis %= 1_000;
+                        self.today_secs += add;
                         self.total_secs += add;
                         self.dirty_secs += add;
+                        changed = true;
                         if self.dirty_secs >= 30 {
                             self.save();
                         }
@@ -73,10 +107,12 @@ impl ListenStats {
         } else {
             self.last_tick = None;
         }
+
+        changed
     }
 
-    pub fn format_hms(&self) -> String {
-        let s = self.total_secs;
+    pub fn format_today_hms(&self) -> String {
+        let s = self.today_secs;
         let h = s / 3600;
         let m = (s % 3600) / 60;
         let sec = s % 60;
@@ -91,6 +127,8 @@ impl ListenStats {
             let _ = fs::create_dir_all(parent);
         }
         let payload = PersistedStats {
+            today_date: self.today_date.clone(),
+            today_secs: self.today_secs,
             total_listen_secs: self.total_secs,
         };
         if let Ok(text) = toml::to_string(&payload) {
@@ -100,11 +138,5 @@ impl ListenStats {
                 self.dirty_secs = 0;
             }
         }
-    }
-}
-
-impl PersistedStats {
-    fn total_secs_safe(&self) -> u64 {
-        self.total_listen_secs
     }
 }

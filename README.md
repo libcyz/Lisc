@@ -1,4 +1,4 @@
-# musicfox-rs
+# Lisc
 
 借鉴 `go-musicfox` 设计的**低内存、Emacs 快捷键思维**终端音乐播放器（Rust 实现）：
 
@@ -16,11 +16,11 @@
 cargo build --release
 
 # 诊断校验（检查 go-musicfox Cookie 复用、网易云二维码接口、mpv IPC）
-./target/release/musicfox-rs --probe
+./target/release/lisc --probe
 
 # 启动播放器（可选附带一个本地音乐目录）
-./target/release/musicfox-rs
-./target/release/musicfox-rs ~/Music
+./target/release/lisc
+./target/release/lisc ~/Music
 ```
 
 ## 常用 Emacs 快捷键
@@ -50,7 +50,7 @@ cargo build --release
 
 ## 自定义配置（可选）
 
-配置文件路径：`~/.config/musicfox-rs/config.toml`
+配置文件路径：`~/.config/lisc/config.toml`
 
 ```toml
 # 默认自动复用 ~/.local/share/go-musicfox/cookie，也可手动指定

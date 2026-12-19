@@ -308,13 +308,21 @@ pub async fn run_worker(
                     let _ = tx.send(BackendEvent::PlaybackStateChanged(PlaybackState::Loading));
                     let title = track.display_title();
                     let target = match track.source {
-                        TrackSource::Local(path) => path.to_string_lossy().into_owned(),
+                        TrackSource::Local(path) => {
+                            if let Some(spec) = track.audio_spec {
+                                let _ = tx.send(BackendEvent::AudioSpecUpdated(spec));
+                            }
+                            path.to_string_lossy().into_owned()
+                        }
                         TrackSource::Netease(song_id) => {
                             let _ = tx.send(BackendEvent::Status(format!(
                                 "正在解析网易云音频 URL: {title} ..."
                             )));
                             match cl.song_url(song_id, quality).await {
-                                Ok(url) => url,
+                                Ok(resolved) => {
+                                    let _ = tx.send(BackendEvent::AudioSpecUpdated(resolved.spec));
+                                    resolved.url
+                                }
                                 Err(e) => {
                                     let _ = tx.send(BackendEvent::TrackPlayError(format!(
                                         "解析《{title}》失败: {e}"
