@@ -1,0 +1,32 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Note: Cargo.lock is intentionally tracked for this binary crate to ensure reproducible builds.
+
+# Local runtime data, cookies, stats, logs, sockets, and QR temps (never commit secrets!)
+cookie
+*.cookie
+*.sock
+*.log
+*.tmp
+stats.toml
+config.local.toml
+qrcode.png
+.env
+.env.*
+
+# Editor & IDE files (Emacs, Vim, VSCode, JetBrains)
+*~
+\#*\#
+.\#*
+*.swp
+*.swo
+.vscode/
+.idea/
+*.iml
+
+# OS generated files
+.DS_Store
+Thumbs.db
