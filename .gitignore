@@ -1,5 +1,6 @@
-# Rust / Cargo build artifacts
+# Rust / Cargo build artifacts & local release packages
 /target/
+/dist/
 **/*.rs.bk
 *.pdb
 
