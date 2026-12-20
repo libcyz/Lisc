@@ -1242,11 +1242,14 @@ fn render_home_console(f: &mut Frame, app: &mut App, area: Rect) {
     let upper_h = inner_h.saturating_sub(lower_h + 1); // 1 row for `├────┤` divider
     let divider_y = card_y + 1 + upper_h;
 
-    // 2. Upper pane: Kitty Graphics pixel-perfect original CRT image (when supported and no popup)
-    //    or universal 24-bit ANSI half-block/dot adaptive fallback
+    // 2. Upper pane: Kitty Graphics pixel-perfect original CRT image (only fall back if an
+    //    active M-x completion popup actually overlaps the image vertically on tiny terminals!)
     if upper_h > 0 {
         let upper_rect = Rect::new(card_x + 1, card_y + 1, inner_w, upper_h);
-        if app.avatar.uses_kitty() && app.minibuffer == MinibufferMode::Inactive {
+        let occluded = minibuffer_popup_top_y(app, f.area())
+            .map(|py| py < upper_rect.y + upper_rect.height)
+            .unwrap_or(false);
+        if app.avatar.uses_kitty() && !occluded {
             app.kitty_placement = app.avatar.fit_kitty_placement(upper_rect);
         } else {
             render_avatar_pane(f, &mut app.avatar, upper_rect);
@@ -1747,6 +1750,21 @@ fn render_slim_player_line(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+/// Returns the top row `y` of the floating `M-x` completions popup when open, or `None`
+/// when minibuffer is inactive or a single-line prompt (which never overlaps upper images).
+fn minibuffer_popup_top_y(app: &App, full_area: Rect) -> Option<u16> {
+    match &app.minibuffer {
+        MinibufferMode::CommandPalette { input, .. } => {
+            let cmd_part = input.split_whitespace().next().unwrap_or("");
+            let visible_rows = filter_commands(cmd_part).len().clamp(1, 9) as u16;
+            let popup_h = visible_rows + 2;
+            let echo_y = full_area.y + full_area.height.saturating_sub(1);
+            Some(echo_y.saturating_sub(popup_h))
+        }
+        _ => None,
+    }
+}
+
 fn render_minibuffer(f: &mut Frame, app: &App, echo_area: Rect, full_area: Rect) {
     match &app.minibuffer {
         MinibufferMode::Inactive => {
@@ -2074,7 +2092,10 @@ fn render_album_cover_pane(f: &mut Frame, app: &mut App, area: Rect, text_bg: Co
 
     let cover_bounds = if app.avatar.has_cover() {
         let bounds = app.avatar.cover_display_bounds(cover_rect);
-        if app.avatar.uses_kitty() && app.minibuffer == MinibufferMode::Inactive {
+        let occluded = minibuffer_popup_top_y(app, f.area())
+            .map(|py| py < bounds.y + bounds.height)
+            .unwrap_or(false);
+        if app.avatar.uses_kitty() && !occluded {
             app.kitty_placement = app.avatar.fit_cover_placement(cover_rect);
         } else {
             let lines = app
