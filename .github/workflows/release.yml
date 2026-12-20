@@ -21,7 +21,7 @@ jobs:
             target_name: linux-x86_64
             archive_ext: tar.gz
             bin_name: lisc
-          - os: macos-14
+          - os: macos-latest
             target_name: darwin-aarch64
             archive_ext: tar.gz
             bin_name: lisc
