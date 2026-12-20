@@ -1,4 +1,4 @@
-g# Lisc
+# Lisc
 
 ![Lisc](assets/preview.png)
 
@@ -8,11 +8,17 @@ g# Lisc
 
 ## 安装
 
+**Linux (x86_64) / macOS (Apple Silicon M 系列)**：
 ```bash
 curl -fsSL https://raw.githubusercontent.com/libcyz/Lisc/main/install.sh | sh
 ```
 
-依赖：`mpv`（音频播放），Linux 波形需要 `parec`（PipeWire/PulseAudio 默认自带）。
+**Windows (x86_64, PowerShell)**：
+```powershell
+irm https://raw.githubusercontent.com/libcyz/Lisc/main/install.ps1 | iex
+```
+
+依赖：`mpv`（音频播放）。
 
 ## 从源码运行
 

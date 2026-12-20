@@ -1,22 +1,22 @@
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::unix::OwnedWriteHalf;
-use tokio::net::UnixStream;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Mutex;
 
 use crate::model::{BackendEvent, PlaybackState};
 
+type BoxedWriter = Box<dyn AsyncWrite + Unpin + Send>;
+type BoxedReader = Box<dyn AsyncRead + Unpin + Send>;
+
 pub struct MpvPlayer {
     child: Mutex<Option<Child>>,
-    socket_path: PathBuf,
-    writer: Mutex<Option<OwnedWriteHalf>>,
+    ipc_endpoint: String,
+    writer: Mutex<Option<BoxedWriter>>,
     event_tx: UnboundedSender<BackendEvent>,
     mpv_bin: String,
     cache_mb: u32,
@@ -31,10 +31,17 @@ impl MpvPlayer {
         event_tx: UnboundedSender<BackendEvent>,
     ) -> Self {
         let pid = std::process::id();
-        let socket_path = std::env::temp_dir().join(format!("lisc-mpv-{pid}.sock"));
+        #[cfg(unix)]
+        let ipc_endpoint = std::env::temp_dir()
+            .join(format!("lisc-mpv-{pid}.sock"))
+            .to_string_lossy()
+            .into_owned();
+        #[cfg(windows)]
+        let ipc_endpoint = format!(r"\\.\pipe\lisc-mpv-{pid}");
+
         Self {
             child: Mutex::new(None),
-            socket_path,
+            ipc_endpoint,
             writer: Mutex::new(None),
             event_tx,
             mpv_bin,
@@ -43,12 +50,29 @@ impl MpvPlayer {
         }
     }
 
+    async fn connect_ipc(&self) -> Result<(BoxedReader, BoxedWriter)> {
+        #[cfg(unix)]
+        {
+            let stream = tokio::net::UnixStream::connect(&self.ipc_endpoint).await?;
+            let (r, w) = tokio::io::split(stream);
+            Ok((Box::new(r), Box::new(w)))
+        }
+        #[cfg(windows)]
+        {
+            let client = tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(&self.ipc_endpoint)?;
+            let (r, w) = tokio::io::split(client);
+            Ok((Box::new(r), Box::new(w)))
+        }
+    }
+
     pub async fn ensure_started(&self) -> Result<()> {
         if self.writer.lock().await.is_some() {
             return Ok(());
         }
 
-        let _ = std::fs::remove_file(&self.socket_path);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.ipc_endpoint);
 
         let child = Command::new(&self.mpv_bin)
             .args([
@@ -68,7 +92,7 @@ impl MpvPlayer {
                 "--audio-device=auto",
                 "--input-media-keys=no",
                 &format!("--volume={}", self.initial_volume),
-                &format!("--input-ipc-server={}", self.socket_path.display()),
+                &format!("--input-ipc-server={}", self.ipc_endpoint),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -79,27 +103,20 @@ impl MpvPlayer {
 
         *self.child.lock().await = Some(child);
 
-        // Wait for Unix socket to come up (up to 5s)
+        // Wait for IPC endpoint (Unix socket or Windows named pipe) up to 5s
         let mut connected = None;
         for _ in 0..100 {
-            match UnixStream::connect(&self.socket_path).await {
-                Ok(stream) => {
-                    connected = Some(stream);
+            match self.connect_ipc().await {
+                Ok(pair) => {
+                    connected = Some(pair);
                     break;
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
             }
         }
-        let stream = connected.ok_or_else(|| {
-            anyhow!(
-                "等待 mpv IPC socket 超时: {}",
-                self.socket_path.display()
-            )
-        })?;
+        let (read_half, mut write_half) = connected
+            .ok_or_else(|| anyhow!("等待 mpv IPC 超时: {}", self.ipc_endpoint))?;
 
-        let (read_half, mut write_half) = stream.into_split();
-
-        // Observe essential playback properties asynchronously — zero polling from UI thread!
         for (id, prop) in [
             (1, "time-pos"),
             (2, "duration"),
@@ -113,7 +130,6 @@ impl MpvPlayer {
 
         *self.writer.lock().await = Some(write_half);
 
-        // Spawn dedicated background reader task for mpv JSON IPC events
         let tx = self.event_tx.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(read_half);
@@ -279,12 +295,14 @@ impl MpvPlayer {
             let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
             let _ = child.kill().await;
         }
-        let _ = std::fs::remove_file(&self.socket_path);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.ipc_endpoint);
     }
 }
 
 impl Drop for MpvPlayer {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket_path);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.ipc_endpoint);
     }
 }

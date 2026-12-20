@@ -58,12 +58,20 @@ impl ListenStats {
     }
 
     fn default_path() -> PathBuf {
+        #[cfg(windows)]
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.is_empty() {
+                return PathBuf::from(appdata).join("lisc").join("stats.toml");
+            }
+        }
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             if !xdg.is_empty() {
                 return PathBuf::from(xdg).join("lisc").join("stats.toml");
             }
         }
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".to_string());
         PathBuf::from(home)
             .join(".local")
             .join("share")
