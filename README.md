@@ -2,9 +2,9 @@
 
 ![Lisc](assets/preview.png)
 
-这是我自己的音乐播放器，借鉴了 [go-musicfox](https://github.com/go-musicfox/go-musicfox) 和 Tsoding 的 sowon2，用于纯净地播放网易云音乐（也可以使用本地音乐）。
+这是我自己的音乐播放器，由于我的16GB内存的小机器经常OOM，所以做了这个项目以节省紧张的内存，借鉴了 [go-musicfox](https://github.com/go-musicfox/go-musicfox) 和 Tsoding 的 [markut](https://github.com/tsoding/markut) ，用于纯净地播放网易云音乐（也可以使用本地音乐）。
 
-快捷键都放在了帮助页中，首页按下 `h`（或任意页面按 `C-h`）即可查看。
+快捷键都放在了帮助页中，首页按下 `h`（或任意页面按 `C-h`）即可查看。由于音频编码方面我还未了解过，所以该项目属于取巧之作，用了MPV的无头播放，也许以后有空的话，我会自己写一套音频编码。
 
 ## 安装
 
@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/libcyz/Lisc/main/install.sh | sh
 irm https://raw.githubusercontent.com/libcyz/Lisc/main/install.ps1 | iex
 ```
 
-依赖：`mpv`（音频播放）。
+依赖：需要下载`mpv`（音频播放）。
 
 ## 从源码运行
 
