@@ -60,8 +60,13 @@ verify_sha256() {
 install_from_source() {
     command -v cargo >/dev/null 2>&1 || err "cargo not found. Install Rust from https://rustup.rs first."
     log "Building $BIN_NAME from source via cargo..."
-    cargo install --git "https://github.com/${REPO}.git" --locked
-    log "Installed via cargo."
+    cargo install --git "https://github.com/${REPO}.git" --locked --force
+    cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin/${BIN_NAME}"
+    if [ -f "$cargo_bin" ]; then
+        mkdir -p "$INSTALL_DIR"
+        install -m 755 "$cargo_bin" "${INSTALL_DIR}/${BIN_NAME}"
+        log "Installed ${BIN_NAME} to ${INSTALL_DIR}/${BIN_NAME}"
+    fi
 }
 
 check_runtime_deps() {
