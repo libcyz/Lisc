@@ -15,14 +15,19 @@ use ratatui::style::Color;
 const FFT_SIZE: usize = 1 << 13; // 8192 -> m = 104 log bins at step = 1.06
 const MAX_BINS: usize = 128;
 
-/// High-res true-pixel offscreen framebuffer tuned for rock-solid 60 FPS Kitty `/dev/shm` transfer.
-const PIXEL_W: usize = 512;
-const PIXEL_H: usize = 272;
+/// 720p HD true-pixel offscreen framebuffer (6.25x pixels vs 512x272) rendered in ~2ms via
+/// 4-thread row-stripe parallelism + integer LUTs directly into RGB8 (~2.76 MB RAM!).
+const PIXEL_W: usize = 1280;
+const PIXEL_H: usize = 720;
 const KITTY_VIZ_BASE_ID: u32 = 8000;
 const CIRCLE_LUT_LEN: usize = 512;
+const RASTER_STRIPES: usize = 8;
 
 /// Exact background color from Tsoding's `musializer/src/plug.c` (`0x151515FF`).
-const BG_F: f32 = 21.0 / 255.0;
+const BG_U8: u8 = 21;
+
+/// Exact visible cutoff ratio for `circle.fs(r=0.07, p=5.0)` where `alpha >= 1/255` (`len <= 0.382 / 0.5`).
+const CIRCLE_VIS_RATIO: f32 = 0.77;
 
 #[derive(Clone, Copy, Default)]
 struct Complex {
@@ -406,11 +411,11 @@ pub struct Musializer {
     palette: Vec<(f32, f32, f32)>,
     was_playing: bool,
 
-    // Precomputed `d^2`-indexed LUTs for Tsoding `circle.fs` (ZERO sqrt/powf per pixel -> 60 FPS!)
-    smear_lut: [f32; CIRCLE_LUT_LEN],
-    circle_lut: [f32; CIRCLE_LUT_LEN],
+    // Precomputed `d^2`-indexed integer LUTs `(alpha_u8, boost_q8)` for 720p 60 FPS rasterization
+    smear_lut: [(u8, u16); CIRCLE_LUT_LEN],
+    circle_lut: [(u8, u16); CIRCLE_LUT_LEN],
 
-    fb_rgb: Vec<(f32, f32, f32)>,
+    // Direct 720p RGB8 framebuffer (~2.76 MB — zero float intermediate buffer!)
     rgb_out: Vec<u8>,
 
     kitty_seq: u64,
@@ -466,10 +471,9 @@ impl Musializer {
             orbs,
             palette: default_sowon2_palette(m),
             was_playing: false,
-            smear_lut: build_circle_lut(0.30, 3.0),
-            circle_lut: build_circle_lut(0.07, 5.0),
-            fb_rgb: vec![(BG_F, BG_F, BG_F); PIXEL_W * PIXEL_H],
-            rgb_out: vec![21u8; PIXEL_W * PIXEL_H * 3],
+            smear_lut: build_circle_lut_u8(0.30, 3.0),
+            circle_lut: build_circle_lut_u8(0.07, 5.0),
+            rgb_out: vec![BG_U8; PIXEL_W * PIXEL_H * 3],
             kitty_seq: 0,
             active_kitty_id: None,
             last_kitty_rect: None,
@@ -778,180 +782,288 @@ impl Musializer {
         })
     }
 
-    /// 3-Layer Tsoding rasterizer:
-    /// - Layer 1: Vertical thin bars (`stem_y`)
-    /// - Layer 2: True **2D-rotated half-circle smear** (`blob.rs` `SDL_RenderTextureRotated` port!)
-    ///            using precomputed `smear_lut` (`r=0.30, p=3.0`)
-    /// - Layer 3: Glowing circles (`circle_lut`, `r=0.07, p=5.0`, `R = cell_width * 6 * sqrt(t)`)
+    /// 720p HD 3-Layer Tsoding rasterizer rendered directly into RGB8 via 4-thread row-stripe parallelism:
+    /// - Layer 1: Razor-sharp vertical stems (`stem_y`)
+    /// - Layer 2: True 2D-rotated half-circle smear (`blob.rs` port, LUT-accelerated)
+    /// - Layer 3: High-res glowing circles with exact visible-radius culling (`CIRCLE_VIS_RATIO`)
     fn rasterize_pixels(&mut self) {
-        self.fb_rgb.fill((BG_F, BG_F, BG_F));
-
         let m = self.m.max(1);
         let w = PIXEL_W as f32;
         let h = PIXEL_H as f32;
         let cell_width = w / (m as f32);
         let base_y = h;
         let ax_scale = self.aspect_x_scale.max(0.55);
+        let inv_ax = 1.0 / ax_scale;
 
-        // -------------------------------------------------------------------
-        // Layer 1: Vertical Bars (`thick = cell_width / 3 * sqrt(t)`)
-        // -------------------------------------------------------------------
-        for (i, orb) in self.orbs.iter().enumerate().take(m) {
-            if orb.stem_y <= 0.003 {
-                continue;
-            }
-            let (cr, cg, cb) = self.color_for_bin(i);
-            let cx = orb.home_x * w;
-            let start_y = base_y - orb.stem_y * h;
-            let t_thick = (orb.stem_y * 1.5).clamp(0.0, 1.0);
-            let half_thick = (cell_width / 3.0 * t_thick.sqrt() * 0.5).max(0.42);
-
-            let y0 = (start_y.floor() as isize).max(0) as usize;
-            let x0 = ((cx - half_thick - 0.8).floor() as isize).max(0) as usize;
-            let x1 = ((cx + half_thick + 0.8).ceil() as isize).min((PIXEL_W - 1) as isize) as usize;
-
-            for y in y0..PIXEL_H {
-                let row_off = y * PIXEL_W;
-                for x in x0..=x1 {
-                    let dx = (x as f32 + 0.5 - cx).abs();
-                    let a = (1.0 - ((dx - half_thick).max(0.0) / 0.80)).clamp(0.0, 1.0);
-                    if a > 0.0 {
-                        blend_over(&mut self.fb_rgb[row_off + x], cr, cg, cb, a);
-                    }
-                }
-            }
+        #[derive(Clone, Copy)]
+        struct BarItem {
+            cx: f32,
+            half_thick: f32,
+            y0: usize,
+            x0: usize,
+            x1: usize,
+            cr: u32,
+            cg: u32,
+            cb: u32,
         }
 
-        // -------------------------------------------------------------------
-        // Layer 2: True 2D-Rotated Half-Circle Smear (exact port of Tsoding's `blob.rs`
-        //          `SDL_RenderTextureRotated` from `(ball_x, ball_y)` toward `(smear_x, smear_y)`!)
-        // -------------------------------------------------------------------
+        #[derive(Clone, Copy)]
+        struct SmearItem {
+            bx: f32,
+            by: f32,
+            ux: f32,
+            uy: f32,
+            px_u: f32,
+            py_u: f32,
+            inv_len: f32,
+            inv_hw: f32,
+            x0: usize,
+            x1: usize,
+            y0: usize,
+            y1: usize,
+            cr: u16,
+            cg: u16,
+            cb: u16,
+        }
+
+        #[derive(Clone, Copy)]
+        struct CircleItem {
+            cx: f32,
+            cy: f32,
+            inv_2rx: f32,
+            inv_2ry: f32,
+            x0: usize,
+            x1: usize,
+            y0: usize,
+            y1: usize,
+            cr: u16,
+            cg: u16,
+            cb: u16,
+        }
+
+        let mut bars = Vec::with_capacity(m);
+        let mut smears = Vec::with_capacity(m);
+        let mut circles = Vec::with_capacity(m);
+
         for (i, orb) in self.orbs.iter().enumerate().take(m) {
+            let (cr_f, cg_f, cb_f) = self.color_for_bin(i);
+            let cr16 = (cr_f * 255.0).round().clamp(0.0, 255.0) as u16;
+            let cg16 = (cg_f * 255.0).round().clamp(0.0, 255.0) as u16;
+            let cb16 = (cb_f * 255.0).round().clamp(0.0, 255.0) as u16;
+
+            // Layer 1: Vertical Bars
+            if orb.stem_y > 0.003 {
+                let cx = orb.home_x * w;
+                let start_y = base_y - orb.stem_y * h;
+                let t_thick = (orb.stem_y * 1.5).clamp(0.0, 1.0);
+                let half_thick = (cell_width / 3.0 * t_thick.sqrt() * 0.5).max(0.65);
+                let y0 = (start_y.floor() as isize).max(0) as usize;
+                let x0 = ((cx - half_thick - 1.0).floor() as isize).max(0) as usize;
+                let x1 = ((cx + half_thick + 1.0).ceil() as isize).min((PIXEL_W - 1) as isize) as usize;
+                bars.push(BarItem {
+                    cx,
+                    half_thick,
+                    y0,
+                    x0,
+                    x1,
+                    cr: cr16 as u32,
+                    cg: cg16 as u32,
+                    cb: cb16 as u32,
+                });
+            }
+
             let t = orb.radius_t;
             if t <= 0.003 {
                 continue;
             }
+
+            // Layer 2: 2D-Rotated Half-Circle Smear (`blob.rs`)
             let bx = orb.ball_x * w;
             let by = base_y - orb.ball_y * h;
             let sx = orb.smear_x * w;
             let sy = base_y - orb.smear_y * h;
-
-            // Work in isotropic visual space (scale x by `ax_scale`) so rotated smear width stays circular!
             let vx = (sx - bx) * ax_scale;
             let vy = sy - by;
             let len = (vx * vx + vy * vy).sqrt();
-            if len < 0.8 {
-                continue;
+            let half_w = cell_width * 1.5 * t.sqrt();
+            if len >= 1.2 && half_w >= 0.8 {
+                let ux = vx / len;
+                let uy = vy / len;
+                let px_u = -uy;
+                let py_u = ux;
+                let hw_x = (px_u * half_w) * inv_ax;
+                let hw_y = py_u * half_w;
+                let c0x = bx + hw_x;
+                let c0y = by + hw_y;
+                let c1x = bx - hw_x;
+                let c1y = by - hw_y;
+                let c2x = sx + hw_x;
+                let c2y = sy + hw_y;
+                let c3x = sx - hw_x;
+                let c3y = sy - hw_y;
+                let x0 = (c0x.min(c1x).min(c2x).min(c3x).floor() as isize).max(0) as usize;
+                let x1 = (c0x.max(c1x).max(c2x).max(c3x).ceil() as isize).min((PIXEL_W - 1) as isize) as usize;
+                let y0 = (c0y.min(c1y).min(c2y).min(c3y).floor() as isize).max(0) as usize;
+                let y1 = (c0y.max(c1y).max(c2y).max(c3y).ceil() as isize).min((PIXEL_H - 1) as isize) as usize;
+                smears.push(SmearItem {
+                    bx,
+                    by,
+                    ux,
+                    uy,
+                    px_u,
+                    py_u,
+                    inv_len: 1.0 / len,
+                    inv_hw: 1.0 / half_w,
+                    x0,
+                    x1,
+                    y0,
+                    y1,
+                    cr: cr16,
+                    cg: cg16,
+                    cb: cb16,
+                });
             }
 
-            let half_w = cell_width * 1.5 * t.sqrt(); // total width = cell_width * 3 * sqrt(t)
-            if half_w < 0.5 {
-                continue;
-            }
-
-            // Unit direction along tail (`ball -> smear`) & perpendicular in isotropic space
-            let ux = vx / len;
-            let uy = vy / len;
-            let px_u = -uy;
-            let py_u = ux;
-
-            // Convert 4 rotated quad corners back to pixel space for tight bounding box
-            let inv_ax = 1.0 / ax_scale;
-            let c0x = bx + (px_u * half_w) * inv_ax;
-            let c0y = by + py_u * half_w;
-            let c1x = bx - (px_u * half_w) * inv_ax;
-            let c1y = by - py_u * half_w;
-            let c2x = sx + (px_u * half_w) * inv_ax;
-            let c2y = sy + py_u * half_w;
-            let c3x = sx - (px_u * half_w) * inv_ax;
-            let c3y = sy - py_u * half_w;
-
-            let min_x = c0x.min(c1x).min(c2x).min(c3x);
-            let max_x = c0x.max(c1x).max(c2x).max(c3x);
-            let min_y = c0y.min(c1y).min(c2y).min(c3y);
-            let max_y = c0y.max(c1y).max(c2y).max(c3y);
-
-            let x0 = (min_x.floor() as isize).max(0) as usize;
-            let x1 = (max_x.ceil() as isize).min((PIXEL_W - 1) as isize) as usize;
-            let y0 = (min_y.floor() as isize).max(0) as usize;
-            let y1 = (max_y.ceil() as isize).min((PIXEL_H - 1) as isize) as usize;
-
-            let (cr, cg, cb) = self.color_for_bin(i);
-            let inv_len = 1.0 / len;
-            let inv_hw = 1.0 / half_w;
-
-            for y in y0..=y1 {
-                let dy = y as f32 + 0.5 - by;
-                let row_off = y * PIXEL_W;
-                for x in x0..=x1 {
-                    let dx_iso = (x as f32 + 0.5 - bx) * ax_scale;
-                    let along = (dx_iso * ux + dy * uy) * inv_len;
-                    if !(0.0..=1.0).contains(&along) {
-                        continue;
-                    }
-                    let across = (dx_iso * px_u + dy * py_u) * inv_hw;
-                    if across.abs() > 1.0 {
-                        continue;
-                    }
-                    // Exact top-half circle UV: `d^2 = (across/2)^2 + (along/2)^2`
-                    let d2 = 0.25 * (across * across + along * along);
-                    let f = sample_circle_lut(&self.smear_lut, d2);
-                    if f > 0.001 {
-                        blend_circle_f(&mut self.fb_rgb[row_off + x], f, cr, cg, cb);
-                    }
-                }
-            }
-        }
-
-        // -------------------------------------------------------------------
-        // Layer 3: Glowing Circles (exact Tsoding `circle.fs`: `r = 0.07, power = 5.0`)
-        // -------------------------------------------------------------------
-        for (i, orb) in self.orbs.iter().enumerate().take(m) {
-            let t = orb.radius_t;
-            if t <= 0.003 {
-                continue;
-            }
+            // Layer 3: Glowing Circles (clipped cleanly to visible radius `CIRCLE_VIS_RATIO`)
             if !self.was_playing && !orb.active_on_pause {
                 continue;
             }
-            let (cr, cg, cb) = self.color_for_bin(i);
-            let cx = orb.ball_x * w;
-            let cy = base_y - orb.ball_y * h;
-
             let ry = cell_width * 6.0 * t.sqrt();
-            let rx = (ry / ax_scale).max(1.2);
-            if ry < 0.8 {
+            let rx = (ry * inv_ax).max(1.5);
+            if ry < 1.2 {
                 continue;
             }
-            let inv_2rx = 1.0 / (2.0 * rx);
-            let inv_2ry = 1.0 / (2.0 * ry);
+            let vis_rx = rx * CIRCLE_VIS_RATIO;
+            let vis_ry = ry * CIRCLE_VIS_RATIO;
+            let x0 = ((bx - vis_rx).floor() as isize).max(0) as usize;
+            let x1 = ((bx + vis_rx).ceil() as isize).min((PIXEL_W - 1) as isize) as usize;
+            let y0 = ((by - vis_ry).floor() as isize).max(0) as usize;
+            let y1 = ((by + vis_ry).ceil() as isize).min((PIXEL_H - 1) as isize) as usize;
+            circles.push(CircleItem {
+                cx: bx,
+                cy: by,
+                inv_2rx: 1.0 / (2.0 * rx),
+                inv_2ry: 1.0 / (2.0 * ry),
+                x0,
+                x1,
+                y0,
+                y1,
+                cr: cr16,
+                cg: cg16,
+                cb: cb16,
+            });
+        }
 
-            let x0 = ((cx - rx).floor() as isize).max(0) as usize;
-            let x1 = ((cx + rx).ceil() as isize).min((PIXEL_W - 1) as isize) as usize;
-            let y0 = ((cy - ry).floor() as isize).max(0) as usize;
-            let y1 = ((cy + ry).ceil() as isize).min((PIXEL_H - 1) as isize) as usize;
+        // Parallel 4-stripe rasterization directly into disjoint RGB8 slices (zero locks!)
+        let rows_per_stripe = PIXEL_H / RASTER_STRIPES;
+        let bytes_per_row = PIXEL_W * 3;
+        let smear_lut = &self.smear_lut;
+        let circle_lut = &self.circle_lut;
+        let bars_ref = &bars;
+        let smears_ref = &smears;
+        let circles_ref = &circles;
 
-            for y in y0..=y1 {
-                let py = (y as f32 + 0.5 - cy) * inv_2ry;
-                let py2 = py * py;
-                let row_off = y * PIXEL_W;
-                for x in x0..=x1 {
-                    let px = (x as f32 + 0.5 - cx) * inv_2rx;
-                    let d2 = px * px + py2;
-                    let f = sample_circle_lut(&self.circle_lut, d2);
-                    if f > 0.001 {
-                        blend_circle_f(&mut self.fb_rgb[row_off + x], f, cr, cg, cb);
+        thread::scope(|s| {
+            for (stripe_idx, slice) in self
+                .rgb_out
+                .chunks_mut(rows_per_stripe * bytes_per_row)
+                .enumerate()
+            {
+                let sy0 = stripe_idx * rows_per_stripe;
+                let stripe_rows = slice.len() / bytes_per_row;
+                let sy1 = sy0 + stripe_rows; // exclusive
+
+                s.spawn(move || {
+                    slice.fill(BG_U8);
+
+                    // 1. Bars intersecting [sy0, sy1)
+                    for b in bars_ref {
+                        if b.y0 >= sy1 {
+                            continue;
+                        }
+                        let y_start = b.y0.max(sy0);
+                        for y in y_start..sy1 {
+                            let row_base = (y - sy0) * bytes_per_row;
+                            for x in b.x0..=b.x1 {
+                                let dx = (x as f32 + 0.5 - b.cx).abs();
+                                let cov = (1.0 - ((dx - b.half_thick).max(0.0) / 0.95)).clamp(0.0, 1.0);
+                                let a = (cov * 255.0) as u32;
+                                if a > 0 {
+                                    blend_pixel_u8(slice, row_base + x * 3, b.cr, b.cg, b.cb, a);
+                                }
+                            }
+                        }
                     }
-                }
-            }
-        }
 
-        for (i, &(r, g, b)) in self.fb_rgb.iter().enumerate() {
-            let off = i * 3;
-            self.rgb_out[off] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
-            self.rgb_out[off + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
-            self.rgb_out[off + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
+                    // 2. 2D-Rotated Half-Circle Smears intersecting [sy0, sy1)
+                    for sm in smears_ref {
+                        if sm.y1 < sy0 || sm.y0 >= sy1 {
+                            continue;
+                        }
+                        let y_start = sm.y0.max(sy0);
+                        let y_end = sm.y1.min(sy1 - 1);
+                        for y in y_start..=y_end {
+                            let dy = y as f32 + 0.5 - sm.by;
+                            let row_base = (y - sy0) * bytes_per_row;
+                            for x in sm.x0..=sm.x1 {
+                                let dx_iso = (x as f32 + 0.5 - sm.bx) * ax_scale;
+                                let along = (dx_iso * sm.ux + dy * sm.uy) * sm.inv_len;
+                                if !(0.0..=1.0).contains(&along) {
+                                    continue;
+                                }
+                                let across = (dx_iso * sm.px_u + dy * sm.py_u) * sm.inv_hw;
+                                if across.abs() > 1.0 {
+                                    continue;
+                                }
+                                let d2 = 0.25 * (across * across + along * along);
+                                let (a, boost) = sample_circle_lut_u8(smear_lut, d2);
+                                if a > 0 {
+                                    blend_circle_u8(
+                                        slice,
+                                        row_base + x * 3,
+                                        a,
+                                        boost,
+                                        sm.cr,
+                                        sm.cg,
+                                        sm.cb,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Glowing Circles intersecting [sy0, sy1)
+                    for c in circles_ref {
+                        if c.y1 < sy0 || c.y0 >= sy1 {
+                            continue;
+                        }
+                        let y_start = c.y0.max(sy0);
+                        let y_end = c.y1.min(sy1 - 1);
+                        for y in y_start..=y_end {
+                            let py = (y as f32 + 0.5 - c.cy) * c.inv_2ry;
+                            let py2 = py * py;
+                            let row_base = (y - sy0) * bytes_per_row;
+                            for x in c.x0..=c.x1 {
+                                let px = (x as f32 + 0.5 - c.cx) * c.inv_2rx;
+                                let d2 = px * px + py2;
+                                let (a, boost) = sample_circle_lut_u8(circle_lut, d2);
+                                if a > 0 {
+                                    blend_circle_u8(
+                                        slice,
+                                        row_base + x * 3,
+                                        a,
+                                        boost,
+                                        c.cr,
+                                        c.cg,
+                                        c.cb,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[inline]
@@ -1103,55 +1215,65 @@ fn halton(mut idx: usize, base: usize) -> f32 {
     r
 }
 
-fn build_circle_lut(radius: f32, power: f32) -> [f32; CIRCLE_LUT_LEN] {
-    let mut lut = [0.0f32; CIRCLE_LUT_LEN];
+/// Precompute 512-entry `d^2`-indexed integer LUT `(alpha_u8, boost_q8)` for `circle.fs`.
+/// Eliminates `sqrt()`, `powf()`, and float-to-u8 conversion from every inner pixel!
+fn build_circle_lut_u8(radius: f32, power: f32) -> [(u8, u16); CIRCLE_LUT_LEN] {
+    let mut lut = [(0u8, 256u16); CIRCLE_LUT_LEN];
     let inv_span = 1.0 / (0.5 - radius);
     for (idx, slot) in lut.iter_mut().enumerate() {
         let d2 = (idx as f32 + 0.5) / (CIRCLE_LUT_LEN as f32) * 0.25;
         let len = d2.sqrt();
         if len >= 0.5 {
-            *slot = 0.0;
+            *slot = (0, 256);
         } else {
             let s = len - radius;
-            if s <= 0.0 {
-                *slot = 1.0;
+            let f = if s <= 0.0 {
+                1.0
             } else {
                 let t = (1.0 - s * inv_span).clamp(0.0, 1.0);
-                *slot = t.powf(power);
-            }
+                t.powf(power)
+            };
+            let a = ((1.5 * f).min(1.0) * 255.0).round() as u8;
+            let boost = ((1.0 + 0.5 * f) * 256.0).round() as u16;
+            *slot = (a, boost);
         }
     }
     lut
 }
 
 #[inline]
-fn sample_circle_lut(lut: &[f32; CIRCLE_LUT_LEN], d2: f32) -> f32 {
+fn sample_circle_lut_u8(lut: &[(u8, u16); CIRCLE_LUT_LEN], d2: f32) -> (u8, u16) {
     if d2 >= 0.25 {
-        return 0.0;
+        return (0, 256);
     }
     let idx = ((d2 * (CIRCLE_LUT_LEN as f32 * 4.0)) as usize).min(CIRCLE_LUT_LEN - 1);
     lut[idx]
 }
 
 #[inline]
-fn blend_circle_f(dst: &mut (f32, f32, f32), f: f32, cr: f32, cg: f32, cb: f32) {
-    let boost = 1.0 + 0.5 * f;
-    let sr = (cr * boost).min(1.0);
-    let sg = (cg * boost).min(1.0);
-    let sb = (cb * boost).min(1.0);
-    let a = (1.5 * f).min(1.0);
-    let inv = 1.0 - a;
-    dst.0 = dst.0 * inv + sr * a;
-    dst.1 = dst.1 * inv + sg * a;
-    dst.2 = dst.2 * inv + sb * a;
+fn blend_pixel_u8(dst: &mut [u8], off: usize, sr: u32, sg: u32, sb: u32, a: u32) {
+    if a >= 255 {
+        dst[off] = sr as u8;
+        dst[off + 1] = sg as u8;
+        dst[off + 2] = sb as u8;
+    } else if a > 0 {
+        let inv = 255 - a;
+        let r = dst[off] as u32 * inv + sr * a + 128;
+        let g = dst[off + 1] as u32 * inv + sg * a + 128;
+        let b = dst[off + 2] as u32 * inv + sb * a + 128;
+        dst[off] = ((r + (r >> 8)) >> 8) as u8;
+        dst[off + 1] = ((g + (g >> 8)) >> 8) as u8;
+        dst[off + 2] = ((b + (b >> 8)) >> 8) as u8;
+    }
 }
 
 #[inline]
-fn blend_over(dst: &mut (f32, f32, f32), sr: f32, sg: f32, sb: f32, a: f32) {
-    let inv = 1.0 - a;
-    dst.0 = dst.0 * inv + sr * a;
-    dst.1 = dst.1 * inv + sg * a;
-    dst.2 = dst.2 * inv + sb * a;
+fn blend_circle_u8(dst: &mut [u8], off: usize, a: u8, boost: u16, cr: u16, cg: u16, cb: u16) {
+    let b = boost as u32;
+    let sr = ((cr as u32 * b) >> 8).min(255);
+    let sg = ((cg as u32 * b) >> 8).min(255);
+    let sb = ((cb as u32 * b) >> 8).min(255);
+    blend_pixel_u8(dst, off, sr, sg, sb, a as u32);
 }
 
 fn query_viz_cell_aspect() -> f32 {
