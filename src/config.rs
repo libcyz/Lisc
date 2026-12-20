@@ -18,14 +18,19 @@ pub struct AppConfig {
     pub keybindings: HashMap<String, String>,
 }
 
+fn user_home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         let mut dirs = Vec::new();
-        if let Some(home) = std::env::var_os("HOME") {
-            let music = PathBuf::from(home).join("Music");
-            if music.exists() {
-                dirs.push(music);
-            }
+        let music = user_home_dir().join("Music");
+        if music.exists() {
+            dirs.push(music);
         }
         Self {
             cookie_path: None,
@@ -42,31 +47,67 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_file_path() -> PathBuf {
+        #[cfg(windows)]
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.is_empty() {
+                return PathBuf::from(appdata).join("lisc").join("config.toml");
+            }
+        }
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             if !xdg.is_empty() {
                 return PathBuf::from(xdg).join("lisc").join("config.toml");
             }
         }
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home)
+        user_home_dir()
             .join(".config")
             .join("lisc")
             .join("config.toml")
     }
 
-    /// Reuses go-musicfox's XDG data cookie file by default:
-    /// `$XDG_DATA_HOME/go-musicfox/cookie` or `~/.local/share/go-musicfox/cookie`
+    /// Reuses go-musicfox's cookie file across Linux, macOS, and Windows.
     pub fn resolved_cookie_path(&self) -> PathBuf {
         if let Some(p) = &self.cookie_path {
             return expand_tilde(p);
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                if !appdata.is_empty() {
+                    return PathBuf::from(appdata).join("go-musicfox").join("cookie");
+                }
+            }
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                if !local.is_empty() {
+                    return PathBuf::from(local).join("go-musicfox").join("cookie");
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mac_path = user_home_dir()
+                .join("Library")
+                .join("Application Support")
+                .join("go-musicfox")
+                .join("cookie");
+            if mac_path.exists() {
+                return mac_path;
+            }
         }
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             if !xdg.is_empty() {
                 return PathBuf::from(xdg).join("go-musicfox").join("cookie");
             }
         }
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home)
+        #[cfg(target_os = "macos")]
+        {
+            return user_home_dir()
+                .join("Library")
+                .join("Application Support")
+                .join("go-musicfox")
+                .join("cookie");
+        }
+        #[cfg(not(target_os = "macos"))]
+        user_home_dir()
             .join(".local")
             .join("share")
             .join("go-musicfox")
@@ -92,14 +133,10 @@ impl AppConfig {
 
 pub fn expand_tilde(path: &PathBuf) -> PathBuf {
     if let Some(s) = path.to_str() {
-        if let Some(stripped) = s.strip_prefix("~/") {
-            if let Ok(home) = std::env::var("HOME") {
-                return PathBuf::from(home).join(stripped);
-            }
+        if let Some(stripped) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+            return user_home_dir().join(stripped);
         } else if s == "~" {
-            if let Ok(home) = std::env::var("HOME") {
-                return PathBuf::from(home);
-            }
+            return user_home_dir();
         }
     }
     path.clone()

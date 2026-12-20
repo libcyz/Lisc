@@ -848,22 +848,45 @@ impl Musializer {
                 self.dirty_frame = false;
 
                 self.kitty_seq = self.kitty_seq.wrapping_add(1);
-                let shm_name = format!("/lisc-viz-{}-{}", std::process::id(), self.kitty_seq);
-                let shm_path = format!("/dev/shm{shm_name}");
-                if fs::write(&shm_path, &self.rgb_out).is_err() {
-                    return;
-                }
-
                 let new_id = KITTY_VIZ_BASE_ID + ((self.kitty_seq as u32) % 2);
                 let old_id = self.active_kitty_id;
-                let name_b64 = base64::engine::general_purpose::STANDARD.encode(shm_name.as_bytes());
-
                 let row1 = rect.y + 1;
                 let col1 = rect.x + 1;
 
+                #[cfg(target_os = "linux")]
+                let (t_mode, payload_b64) = {
+                    let shm_name = format!("/lisc-viz-{}-{}", std::process::id(), self.kitty_seq);
+                    let shm_path = format!("/dev/shm{shm_name}");
+                    if fs::write(&shm_path, &self.rgb_out).is_err() {
+                        return;
+                    }
+                    (
+                        "s",
+                        base64::engine::general_purpose::STANDARD.encode(shm_name.as_bytes()),
+                    )
+                };
+
+                #[cfg(not(target_os = "linux"))]
+                let (t_mode, payload_b64) = {
+                    // macOS & Windows: Kitty `t=t` reads & auto-deletes temporary file containing "tty-graphics-protocol"
+                    let tmp_path = std::env::temp_dir().join(format!(
+                        "tty-graphics-protocol-lisc-{}-{}.rgb",
+                        std::process::id(),
+                        self.kitty_seq
+                    ));
+                    if fs::write(&tmp_path, &self.rgb_out).is_err() {
+                        return;
+                    }
+                    (
+                        "t",
+                        base64::engine::general_purpose::STANDARD
+                            .encode(tmp_path.to_string_lossy().as_bytes()),
+                    )
+                };
+
                 let _ = write!(
                     out,
-                    "\x1b7\x1b[{row1};{col1}H\x1b_Ga=T,f=24,t=s,s={PIXEL_W},v={PIXEL_H},i={new_id},c={},r={},z=-1,C=1,q=2;{name_b64}\x1b\\\x1b8",
+                    "\x1b7\x1b[{row1};{col1}H\x1b_Ga=T,f=24,t={t_mode},s={PIXEL_W},v={PIXEL_H},i={new_id},c={},r={},z=-1,C=1,q=2;{payload_b64}\x1b\\\x1b8",
                     rect.width, rect.height
                 );
                 if let Some(prev) = old_id {

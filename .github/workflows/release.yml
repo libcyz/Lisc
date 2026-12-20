@@ -19,10 +19,16 @@ jobs:
         include:
           - os: ubuntu-latest
             target_name: linux-x86_64
-          - os: ubuntu-24.04-arm
-            target_name: linux-aarch64
+            archive_ext: tar.gz
+            bin_name: lisc
           - os: macos-14
             target_name: darwin-aarch64
+            archive_ext: tar.gz
+            bin_name: lisc
+          - os: windows-latest
+            target_name: windows-x86_64
+            archive_ext: zip
+            bin_name: lisc.exe
 
     steps:
       - uses: actions/checkout@v4
@@ -37,19 +43,29 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Package tarball
+      - name: Package (Unix tar.gz)
+        if: matrix.archive_ext == 'tar.gz'
         shell: bash
         run: |
           mkdir -p dist
-          cp target/release/lisc dist/lisc
+          cp "target/release/${{ matrix.bin_name }}" "dist/${{ matrix.bin_name }}"
           cp README.md dist/README.md
-          tar -czf "dist/lisc-${{ matrix.target_name }}.tar.gz" -C dist lisc README.md
+          tar -czf "dist/lisc-${{ matrix.target_name }}.tar.gz" -C dist "${{ matrix.bin_name }}" README.md
+
+      - name: Package (Windows zip)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/release/${{ matrix.bin_name }}" "dist/${{ matrix.bin_name }}"
+          Copy-Item "README.md" "dist/README.md"
+          Compress-Archive -Path "dist/${{ matrix.bin_name }}", "dist/README.md" -DestinationPath "dist/lisc-${{ matrix.target_name }}.zip" -Force
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: lisc-${{ matrix.target_name }}
-          path: dist/lisc-${{ matrix.target_name }}.tar.gz
+          path: dist/lisc-${{ matrix.target_name }}.${{ matrix.archive_ext }}
 
   publish:
     name: Publish GitHub Release
@@ -64,12 +80,12 @@ jobs:
 
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
-        run: sha256sum lisc-*.tar.gz > SHA256SUMS.txt
+        run: sha256sum lisc-* > SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            artifacts/lisc-*.tar.gz
+            artifacts/lisc-*
             artifacts/SHA256SUMS.txt
