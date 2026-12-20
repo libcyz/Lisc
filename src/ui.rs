@@ -2111,33 +2111,8 @@ fn render_album_cover_pane(f: &mut Frame, app: &mut App, area: Rect, text_bg: Co
         ph_rect
     };
 
-    // Track title centered directly under the album cover: `♪ {Song} - {Artist} ♪`
-    let title_y = cover_bounds.y + cover_bounds.height + 1;
-    if title_y < area.y + area.height {
-        let title_text = match &app.now_playing {
-            Some(t) => format!("♪ {} ♪", t.display_title()),
-            None => "♪ No track playing (r: recent · p: playlist) ♪".to_string(),
-        };
-        let line = Line::from(Span::styled(
-            title_text,
-            Style::default()
-                .fg(Color::Rgb(230, 228, 222))
-                .bg(text_bg),
-        ));
-        let title_area = Rect::new(
-            cover_bounds.x,
-            title_y,
-            (area.x + area.width)
-                .saturating_sub(cover_bounds.x)
-                .min(cover_bounds.width.max(24)),
-            1,
-        );
-        f.render_widget(Paragraph::new(line).alignment(Alignment::Center), title_area);
-    }
-
-    // Progress bar strictly flush with album cover edges (`cover_bounds.x .. cover_bounds.x + cover_bounds.width`),
-    // followed immediately by `  00:01/03:26` to its right!
-    let bar_y = title_y + 1;
+    // 1. Progress bar directly below the album cover (flush with cover edges), followed by `00:01/03:26`
+    let bar_y = cover_bounds.y + cover_bounds.height + 1;
     if bar_y < area.y + area.height && app.now_playing.is_some() {
         let time_label = format!(
             "{}/{}",
@@ -2177,6 +2152,34 @@ fn render_album_cover_pane(f: &mut Frame, app: &mut App, area: Rect, text_bg: Co
                 time_rect,
             );
         }
+    }
+
+    // 2. Track title directly below the progress bar: `♪ {Song} - {Artist} ♪`
+    let title_y = if app.now_playing.is_some() {
+        bar_y + 1
+    } else {
+        bar_y
+    };
+    if title_y < area.y + area.height {
+        let title_text = match &app.now_playing {
+            Some(t) => format!("♪ {} ♪", t.display_title()),
+            None => "♪ No track playing (r: recent · p: playlist) ♪".to_string(),
+        };
+        let line = Line::from(Span::styled(
+            title_text,
+            Style::default()
+                .fg(Color::Rgb(230, 228, 222))
+                .bg(text_bg),
+        ));
+        let title_area = Rect::new(
+            cover_bounds.x,
+            title_y,
+            (area.x + area.width)
+                .saturating_sub(cover_bounds.x)
+                .min(cover_bounds.width.max(24)),
+            1,
+        );
+        f.render_widget(Paragraph::new(line).alignment(Alignment::Center), title_area);
     }
 }
 

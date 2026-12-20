@@ -88,7 +88,7 @@ fn run_tui(
     let mut app = App::new(config, cmd_tx);
     let mut needs_redraw = true;
     let mut last_viz_tick = Instant::now();
-    const VIZ_FRAME_INTERVAL: Duration = Duration::from_millis(33); // ~30 FPS only on Album view
+    const VIZ_FRAME_INTERVAL: Duration = Duration::from_millis(16); // ~60 FPS only on Album view
 
     let loop_res = (|| -> Result<()> {
         while !app.should_quit {
