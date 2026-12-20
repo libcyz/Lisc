@@ -23,19 +23,20 @@ fn aes_cbc_encrypt_base64(plaintext: &[u8], key: &[u8; 16]) -> String {
 
 fn rsa_encrypt_hex(secret_key: &[u8; 16]) -> String {
     let mut padded = [0u8; 128];
+    // 网易云采用无填充大整数幂模，需将 16 字节随机密钥右对齐填零至 128 字节
     padded[128 - 16..].copy_from_slice(secret_key);
     let m = BigUint::from_bytes_be(&padded);
     let n = BigUint::parse_bytes(RSA_MODULUS_HEX.as_bytes(), 16).expect("valid hex modulus");
     let e = BigUint::from(RSA_EXPONENT);
-    let c = m.modpow(&e, &n);
-    let raw = c.to_bytes_be();
+    let raw = m.modpow(&e, &n).to_bytes_be();
+
     let mut out = [0u8; 128];
     let start = 128usize.saturating_sub(raw.len());
     out[start..].copy_from_slice(&raw[raw.len().saturating_sub(128)..]);
     hex::encode(out)
 }
 
-/// NetEase `weapi` encryption matching `go-musicfox/netease-music/util/cryto.go`.
+/// 网易云 weapi 双层 AES-128-CBC 与 RSA 参数加密。
 pub fn weapi_encrypt(json_payload: &str) -> (String, String) {
     let mut rng = rand::thread_rng();
     let mut secret_key = [0u8; 16];

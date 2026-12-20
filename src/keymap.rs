@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// All interactive Emacs-style commands runnable either by keybinding or `M-x <command>`.
+/// 所有交互命令，既可绑定快捷键也可通过 M-x 执行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandId {
     // Minibuffer / Emacs core
@@ -442,7 +442,7 @@ impl EmacsKeymap {
         let mut map = HashMap::new();
 
         let defaults: &[(&str, CommandId)] = &[
-            // Core Emacs chords (plus classic ESC <key> Meta fallbacks)
+            // Emacs 核心按键与 ESC 前缀兼容
             ("M-x", CommandId::ExecuteExtendedCommand),
             ("ESC x", CommandId::ExecuteExtendedCommand),
             ("ESC n", CommandId::NextTrack),

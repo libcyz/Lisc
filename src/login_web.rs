@@ -72,12 +72,7 @@ pub fn open_in_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Starts an Antigravity-style browser QR login flow:
-/// 1. Binds an ephemeral local HTTP server on `127.0.0.1:0`.
-/// 2. Fetches NetEase QR `unikey` and renders crisp inline SVG on the local webpage.
-/// 3. Launches the user's system browser to `http://127.0.0.1:<port>/`.
-/// 4. Background task polls NetEase `/weapi/login/qrcode/client/login`; upon 803,
-///    cookies are persisted to `~/.local/share/go-musicfox/cookie` and the server exits cleanly.
+/// 启动临时本地 HTTP 服务并唤起浏览器展示网易云扫码页，扫码成功后自动落盘 Cookie 并关闭服务。
 pub async fn start_web_qr_login(
     client: NeteaseClient,
     event_tx: UnboundedSender<BackendEvent>,
@@ -196,7 +191,7 @@ pub async fn start_web_qr_login(
         }
     });
 
-    // Lightweight HTTP/1.1 server loop (no web framework bloat!)
+    // 轻量原生 TCP HTTP/1.1 循环，避免引入额外 Web 框架
     let srv_state = Arc::clone(&state);
     let srv_client = client;
     tokio::spawn(async move {

@@ -89,7 +89,7 @@ impl NeteaseClient {
         Ok(n)
     }
 
-    pub fn save_cookies(&self) -> Result<()> {
+    fn save_cookies(&self) -> Result<()> {
         self.cookies.lock().unwrap().save()
     }
 
@@ -221,17 +221,11 @@ impl NeteaseClient {
                     .unwrap_or("Untitled")
                     .to_string();
                 let track_count = item.get("trackCount").and_then(Value::as_u64).unwrap_or(0);
-                let creator = item
-                    .pointer("/creator/nickname")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
                 if id != 0 {
                     out.push(Playlist {
                         id,
                         name,
                         track_count,
-                        creator,
                     });
                 }
             }
@@ -258,7 +252,7 @@ impl NeteaseClient {
             return Err(anyhow!("playlist/detail returned code {code}"));
         }
 
-        // NetEase may return partial `tracks` and full `trackIds`; fetch remaining via song/detail if needed.
+        // 歌单接口只返回前段曲目，其余通过 song/detail 按批补齐
         let mut tracks = Vec::new();
         if let Some(arr) = val.pointer("/playlist/tracks").and_then(Value::as_array) {
             for item in arr {
@@ -474,7 +468,7 @@ impl NeteaseClient {
         Ok(ResolvedAudio { url, spec })
     }
 
-    /// Fetch synced LRC (and optional translation LRC) via `/weapi/song/lyric`.
+    /// 拉取网易云同步歌词与翻译文本。
     pub async fn song_lyric(&self, song_id: i64) -> Result<Vec<crate::lyric::LyricLine>> {
         let val = self
             .post_weapi(
@@ -515,24 +509,14 @@ impl NeteaseClient {
         Ok(bytes.to_vec())
     }
 
-    /// Report song start (`startplay`) to NetEase so cloud "最近播放" stays in sync.
-    pub async fn report_play_start(&self, song_id: i64) -> Result<()> {
+    /// 向网易云 weblog 接口上报播放日志，使云端最近播放保持同步。
+    async fn post_weblog(&self, logs: Value) -> Result<()> {
         let csrf = self
             .cookies
             .lock()
             .unwrap()
             .get("__csrf")
             .unwrap_or_default();
-        let logs = json!([{
-            "action": "startplay",
-            "json": {
-                "id": song_id,
-                "type": "song",
-                "content": "",
-                "mainsite": "1",
-                "mainsiteWeb": "1",
-            }
-        }]);
         let url = format!("https://clientlogusf.music.163.com/weapi/feedback/weblog?csrf_token={csrf}");
         let _ = self
             .post_weapi(
@@ -548,14 +532,21 @@ impl NeteaseClient {
         Ok(())
     }
 
-    /// Report song end (`play`) to NetEase so cloud "最近播放" / 听歌记录 updates in real time.
+    pub async fn report_play_start(&self, song_id: i64) -> Result<()> {
+        let logs = json!([{
+            "action": "startplay",
+            "json": {
+                "id": song_id,
+                "type": "song",
+                "content": "",
+                "mainsite": "1",
+                "mainsiteWeb": "1",
+            }
+        }]);
+        self.post_weblog(logs).await
+    }
+
     pub async fn report_play_end(&self, song_id: i64, played_secs: u64, completed: bool) -> Result<()> {
-        let csrf = self
-            .cookies
-            .lock()
-            .unwrap()
-            .get("__csrf")
-            .unwrap_or_default();
         let end_type = if completed { "playend" } else { "ui" };
         let logs = json!([{
             "action": "play",
@@ -572,22 +563,10 @@ impl NeteaseClient {
                 "content": "",
             }
         }]);
-        let url = format!("https://clientlogusf.music.163.com/weapi/feedback/weblog?csrf_token={csrf}");
-        let _ = self
-            .post_weapi(
-                &url,
-                json!({
-                    "logs": logs.to_string(),
-                    "csrf_token": csrf,
-                }),
-                true,
-                &[("os", "pc")],
-            )
-            .await?;
-        Ok(())
+        self.post_weblog(logs).await
     }
 
-    /// QR Login Step 1: obtain unikey + scannable NetEase QR URL.
+    /// 申请扫码登录的 unikey 与二维码链接。
     pub async fn qr_get_key(&self) -> Result<(String, String)> {
         let val = self
             .post_weapi(
@@ -617,7 +596,7 @@ impl NeteaseClient {
         Ok((unikey, qr_url))
     }
 
-    /// QR Login Step 2: poll QR scan/confirm status. On 803, cookies are merged & saved automatically.
+    /// 轮询扫码状态，状态码 803 时自动保存登录 Cookie。
     pub async fn qr_check_status(&self, unikey: &str) -> Result<QrPollStatus> {
         let val = self
             .post_weapi(
@@ -685,7 +664,7 @@ fn parse_short_song(item: &Value) -> Option<Track> {
         })
         .unwrap_or_default();
 
-    // Reuse go-musicfox cover URL rule: al.picUrl / album.picUrl + `?param=512y512`
+    // 按 go-musicfox 规则拼接 512x512 缩略图参数，节省流量与内存
     let cover_url = item
         .pointer("/al/picUrl")
         .or_else(|| item.pointer("/album/picUrl"))

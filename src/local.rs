@@ -19,6 +19,7 @@ fn is_audio_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 仅读取本地音频标签与码率信息，不解码 PCM 数据。
 fn read_track_metadata(path: PathBuf) -> Track {
     let fallback_name = path
         .file_stem()
@@ -45,6 +46,7 @@ fn read_track_metadata(path: PathBuf) -> Track {
                             .map(|ext| ext.to_ascii_uppercase())
                     }),
             };
+
             let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
             let name = tag
                 .and_then(|t| t.title().map(|s| s.into_owned()))
@@ -85,7 +87,7 @@ fn read_track_metadata(path: PathBuf) -> Track {
     }
 }
 
-/// Extract embedded album cover bytes from a local audio file (MP3/FLAC/M4A/etc.) via `lofty`.
+/// 提取本地音频文件中内嵌的第一张封面图片字节。
 pub fn extract_local_cover_bytes(path: &Path) -> Option<Vec<u8>> {
     let tagged = Probe::open(path).ok()?.read().ok()?;
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
@@ -117,7 +119,7 @@ fn collect_audio_paths(root: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     }
 }
 
-/// Scan a local directory (or single audio file) on a blocking worker thread so the UI never stalls.
+/// 在独立阻塞线程池扫描本地路径，避免磁盘 I/O 阻塞异步运行时和 UI。
 pub async fn scan_local_path(path: PathBuf) -> Result<Vec<Track>> {
     tokio::task::spawn_blocking(move || {
         if !path.exists() {
@@ -132,8 +134,7 @@ pub async fn scan_local_path(path: PathBuf) -> Result<Vec<Track>> {
 
         let mut paths = Vec::new();
         collect_audio_paths(&path, &mut paths, 0);
-        let tracks = paths.into_iter().map(read_track_metadata).collect();
-        Ok(tracks)
+        Ok(paths.into_iter().map(read_track_metadata).collect())
     })
     .await?
 }
@@ -144,24 +145,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_scan_local_dir_with_wav() {
-        let dir = std::env::temp_dir().join(format!(
-            "lisc-local-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("lisc-local-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let wav_path = dir.join("demo_track.wav");
-        // Minimal valid 44-byte PCM WAV header + 4 bytes silence
+
+        // 构造最小合法 44 字节 PCM WAV 头 + 4 字节静音数据
         let mut wav = Vec::new();
         wav.extend_from_slice(b"RIFF");
         wav.extend_from_slice(&(40u32).to_le_bytes());
         wav.extend_from_slice(b"WAVEfmt ");
         wav.extend_from_slice(&(16u32).to_le_bytes());
-        wav.extend_from_slice(&(1u16).to_le_bytes()); // PCM
-        wav.extend_from_slice(&(1u16).to_le_bytes()); // mono
-        wav.extend_from_slice(&(8000u32).to_le_bytes()); // sample rate
-        wav.extend_from_slice(&(16000u32).to_le_bytes()); // byte rate
-        wav.extend_from_slice(&(2u16).to_le_bytes()); // block align
-        wav.extend_from_slice(&(16u16).to_le_bytes()); // bits
+        wav.extend_from_slice(&(1u16).to_le_bytes());
+        wav.extend_from_slice(&(1u16).to_le_bytes());
+        wav.extend_from_slice(&(8000u32).to_le_bytes());
+        wav.extend_from_slice(&(16000u32).to_le_bytes());
+        wav.extend_from_slice(&(2u16).to_le_bytes());
+        wav.extend_from_slice(&(16u16).to_le_bytes());
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&(4u32).to_le_bytes());
         wav.extend_from_slice(&[0u8; 4]);

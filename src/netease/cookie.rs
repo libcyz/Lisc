@@ -6,8 +6,7 @@ use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Exact JSON entry schema compatible with `github.com/juju/persistent-cookiejar`
-/// used by `go-musicfox` at `~/.local/share/go-musicfox/cookie`.
+/// 兼容 go-musicfox 使用的 persistent-cookiejar JSON 条目结构。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct PersistentCookie {
@@ -83,7 +82,7 @@ impl CookieStore {
         self.get("MUSIC_U").is_some()
     }
 
-    /// Build a deduplicated `Cookie` HTTP header string for requests to `music.163.com`.
+    /// 构造发送给 music.163.com 的去重 Cookie 请求头。
     pub fn cookie_header_for_music163(&self, extra: &[(&str, &str)]) -> String {
         let mut map: BTreeMap<String, String> = BTreeMap::new();
         for c in &self.entries {
@@ -197,7 +196,7 @@ impl CookieStore {
         });
     }
 
-    /// Persist atomically in `juju/persistent-cookiejar` format with 0600 permissions on Unix.
+    /// 以兼容 go-musicfox 的 JSON 格式原子落盘，Unix 下设为 0600 权限。
     pub fn save(&self) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)
