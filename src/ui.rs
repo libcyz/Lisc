@@ -393,10 +393,6 @@ impl App {
                     self.execute_command(CommandId::ShowHelp);
                     return;
                 }
-                KeyCode::Char('m') => {
-                    self.execute_command(CommandId::CyclePlayMode);
-                    return;
-                }
                 KeyCode::Char('q') => {
                     self.execute_command(CommandId::Quit);
                     return;
@@ -412,10 +408,6 @@ impl App {
         {
             if ev.code == KeyCode::Char('q') {
                 self.execute_command(CommandId::PreviousBuffer);
-                return;
-            }
-            if ev.code == KeyCode::Char('m') && self.active_buffer == BufferKind::Album {
-                self.execute_command(CommandId::CyclePlayMode);
                 return;
             }
             if ev.code == KeyCode::Char('g') {
@@ -1641,27 +1633,29 @@ fn render_help_view(f: &mut Frame, app: &App, area: Rect) {
 
     let lines = vec![
         Line::from(Span::styled(
-            "Emacs Keybindings & M-x Commands",
+            "Keybindings",
             Style::default()
                 .fg(CARD_PURPLE)
                 .bg(PURE_BLACK)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        help_row("v / C-x v", "全局快捷键：随时进入播放模式（专辑封面 + Tsoding 波形球）"),
-        help_row("r / p / h", "主页快捷键直达：recent / playlist / help"),
-        help_row("Space", "播放 / 暂停（播放页暂停时波形球自然下落） · Ctrl-C / q 退出"),
-        help_row("M-x / ESC x", "打开命令器（模糊匹配 · TAB 补全 · 支持直接带参如 M-x search 周杰伦）"),
-        help_row("C-g", "取消当前前缀 / 退出 Minibuffer / 清除过滤"),
-        help_row("C-n / C-p", "列表下移 / 上移    C-v / M-v 向下 / 向上翻页"),
-        help_row("M-< / M->", "跳至顶部 / 底部    RET 播放曲目或进入歌单 · q 返回上一层"),
-        help_row("M-n / M-p", "下一首 / 上一首    C-f / C-b 快进 / 快退 5s"),
-        help_row("M-= / M--", "音量 +5 / -5       M-m 切换播放模式 · M-a 加入队列"),
-        help_row("C-s / C-x b", "过滤当前列表       在 Buffer 间轮换"),
-        help_row("C-x h / r / p", "主页 / 最近播放 / 歌单   C-x d 每日推荐 · C-x s 搜索"),
-        help_row("C-x C-f", "扫描本地音乐目录或文件 (mp3/flac/m4a/ogg/opus/wav)"),
-        help_row("C-x l", "跳转浏览器二维码扫码登录（共享 ~/.local/share/go-musicfox/cookie）"),
-        help_row("C-x C-c", "保存听歌时长并优雅退出后台 mpv"),
+        help_row("v / C-x v", "播放页"),
+        help_row("r / p / h", "最近 / 歌单 / 帮助（首页）"),
+        help_row("Space", "播放 / 暂停"),
+        help_row("m / M-m", "循环模式 (LOOP / 1-LP / SHUF / SEQ)"),
+        help_row("M-n / M-p", "下一首 / 上一首"),
+        help_row("C-f / C-b", "快进 / 快退 5s"),
+        help_row("+ / -", "音量 +5 / -5"),
+        help_row("C-n / C-p", "下移 / 上移   C-v / M-v 翻页"),
+        help_row("M-< / M->", "顶部 / 底部   RET 播放 · q 返回"),
+        help_row("C-s / g", "过滤列表 / 刷新"),
+        help_row("M-a / C-x b", "加入队列 / 切换页面"),
+        help_row("C-x s / d", "搜索 / 每日推荐"),
+        help_row("C-x C-f", "本地音乐"),
+        help_row("C-x l", "网页扫码登录"),
+        help_row("M-x / C-g", "命令器 / 取消"),
+        help_row("Ctrl-C / q", "退出（首页）"),
     ];
 
     let content_area = Rect::new(

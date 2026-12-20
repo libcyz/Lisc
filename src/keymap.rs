@@ -126,8 +126,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: CommandId::CyclePlayMode,
         name: "play-mode",
-        doc: "切换播放模式 (list-loop / single-loop / shuffle / ordered)",
-        default_keys: "M-m",
+        doc: "切换播放模式 (LOOP / 1-LP / SHUF / SEQ)",
+        default_keys: "m",
     },
     CommandSpec {
         id: CommandId::QualityPrompt,
@@ -485,6 +485,7 @@ impl EmacsKeymap {
             ("+", CommandId::VolumeUp),
             ("M--", CommandId::VolumeDown),
             ("-", CommandId::VolumeDown),
+            ("m", CommandId::CyclePlayMode),
             ("M-m", CommandId::CyclePlayMode),
             ("M-a", CommandId::AppendToQueue),
             // Sources & Auth
