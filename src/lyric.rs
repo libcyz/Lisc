@@ -8,8 +8,7 @@ pub struct LyricLine {
     pub trans: Option<String>,
 }
 
-/// Parse standard LRC text (`[mm:ss.xx]`, `[mm:ss.xxx]`, multi-timestamp lines)
-/// and optionally merge translated LRC lines by nearest timestamp.
+/// 解析标准 LRC 歌词文本，并在提供译文时按相近时间戳自动合并。
 pub fn parse_lrc(raw_lrc: &str, raw_trans: Option<&str>) -> Vec<LyricLine> {
     let mut lines = parse_single_lrc(raw_lrc);
     if lines.is_empty() {
@@ -19,12 +18,12 @@ pub fn parse_lrc(raw_lrc: &str, raw_trans: Option<&str>) -> Vec<LyricLine> {
     if let Some(t_raw) = raw_trans {
         let trans_lines = parse_single_lrc(t_raw);
         for line in &mut lines {
-            if let Some(matched) = trans_lines
+            let matched = trans_lines
                 .iter()
-                .find(|tl| (tl.time_secs - line.time_secs).abs() <= 0.35 && !tl.text.is_empty())
-            {
-                if matched.text != line.text {
-                    line.trans = Some(matched.text.clone());
+                .find(|tl| (tl.time_secs - line.time_secs).abs() <= 0.35 && !tl.text.is_empty());
+            if let Some(tl) = matched {
+                if tl.text != line.text {
+                    line.trans = Some(tl.text.clone());
                 }
             }
         }
@@ -39,6 +38,7 @@ fn parse_single_lrc(raw: &str) -> Vec<LyricLine> {
         let mut rest = line.trim();
         let mut timestamps = Vec::new();
 
+        // 一行可能包含多个时间标签，例如 [00:12.50][00:30.00]副歌
         while let Some(after_open) = rest.strip_prefix('[') {
             let Some(close_idx) = after_open.find(']') else {
                 break;
@@ -48,7 +48,7 @@ fn parse_single_lrc(raw: &str) -> Vec<LyricLine> {
                 timestamps.push(ts);
                 rest = &after_open[close_idx + 1..];
             } else {
-                // Metadata tag like [ar:...] or [ti:...], skip entire line
+                // 非时间元信息标签，整行跳过
                 timestamps.clear();
                 break;
             }
@@ -67,6 +67,7 @@ fn parse_single_lrc(raw: &str) -> Vec<LyricLine> {
         }
     }
 
+    // 使用 total_cmp 按浮点时间戳稳定排序，避免 NaN 导致 panic
     out.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
     out
 }
@@ -82,24 +83,21 @@ fn parse_timestamp(tag: &str) -> Option<f64> {
     }
 }
 
-/// Find the index of the currently active lyric line for `position_secs`.
+/// 根据当前播放秒数二分查找高亮歌词行索引。
 pub fn active_line_index(lines: &[LyricLine], position_secs: f64) -> Option<usize> {
     if lines.is_empty() {
         return None;
     }
-    let pos = position_secs + 0.15; // tiny visual lead for snappy feel
+    // 提前 0.15 秒切行，人眼观感更跟拍
+    let pos = position_secs + 0.15;
+    // partition_point 返回首个严格大于 pos 的下标
     let idx = lines.partition_point(|l| l.time_secs <= pos);
-    if idx == 0 {
-        Some(0)
-    } else {
-        Some(idx - 1)
-    }
+    Some(idx.saturating_sub(1))
 }
 
-/// Try reading a sidecar `.lrc` file next to a local audio file (e.g. `song.flac` -> `song.lrc`).
+/// 尝试读取本地音频同目录下的同名 .lrc 歌词文件。
 pub fn load_local_lrc(audio_path: &Path) -> Option<Vec<LyricLine>> {
-    let lrc_path = audio_path.with_extension("lrc");
-    let text = fs::read_to_string(lrc_path).ok()?;
+    let text = fs::read_to_string(audio_path.with_extension("lrc")).ok()?;
     let parsed = parse_lrc(&text, None);
     if parsed.is_empty() {
         None

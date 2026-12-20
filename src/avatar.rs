@@ -9,10 +9,10 @@ use ratatui::text::{Line, Span};
 
 use crate::model::CoverArt;
 
-/// Compile-time embedded exact original CRT dot-matrix PNG (`assets/lain.png`).
+/// 编译期嵌入的主页原图。
 const EMBEDDED_LAIN_PNG: &[u8] = include_bytes!("../assets/lain.png");
 
-/// Compile-time embedded proportionally scaled 24-bit ANSI `▪` dot-matrix (`assets/lain.txt`).
+/// 编译期嵌入的 24-bit ANSI 点阵降级文本。
 const EMBEDDED_LAIN_TXT: &str = include_str!("../assets/lain.txt");
 
 const KITTY_INITIAL_ID: u32 = 42;
@@ -47,9 +47,7 @@ pub struct KittyPlacement {
     pub target: KittyTarget,
 }
 
-/// Unified terminal graphics & 24-bit ANSI renderer for both:
-/// - Home screen Lain portrait (`assets/lain.png` / `assets/lain.txt`)
-/// - Album view square album cover art (fetched asynchronously from NetEase / local tags)
+/// 管理主页 Lain 头像与播放页专辑封面的 Kitty 图形协议和 24-bit 字符降级渲染。
 pub struct AvatarCache {
     // Home Lain asset
     grid: Option<AvatarGrid>,
@@ -58,7 +56,7 @@ pub struct AvatarCache {
     cached_size: (u16, u16),
     cached_lines: Vec<Line<'static>>,
 
-    // Current playing track's album cover (only 1 track cached -> low memory!)
+    // 仅缓存当前播放这一首曲目的封面
     cover_grid: Option<AvatarGrid>,
     cover_aspect: f64,
     cover_png_b64: String,
@@ -66,7 +64,7 @@ pub struct AvatarCache {
     cover_cached_size: (u16, u16),
     cover_cached_lines: Vec<Line<'static>>,
 
-    // Shared Kitty Graphics Protocol state (atomic `a=T` + fresh IDs -> never goes black on resize)
+    // Kitty 图形协议状态，每次缩放用递增 ID 原子重绘防黑屏
     kitty_supported: bool,
     next_image_id: u32,
     active_image_id: Option<u32>,
@@ -139,18 +137,17 @@ impl AvatarCache {
         }
     }
 
-    /// Force Kitty image re-placement after terminal resize/clear (`\x1b[2J`).
+    /// 窗口缩放清屏后重置缓存，强制下帧重新发送 Kitty 图片。
     pub fn invalidate_placement(&mut self) {
         self.kitty_placed = None;
     }
 
-    /// Compute strictly proportional, centered Kitty placement for Home Lain portrait.
+    /// 计算主页 Lain 头像在指定区域内的等比居中位置。
     pub fn fit_kitty_placement(&self, upper_rect: Rect) -> Option<KittyPlacement> {
         fit_proportional_placement(upper_rect, self.png_aspect, KittyTarget::Lain)
     }
 
-    /// Compute exact display bounds `(x, y, w, h)` of the proportionally fitted Album Cover
-    /// inside `cover_rect` (used to align the progress bar flush with the album cover!).
+    /// 计算专辑封面实际绘制包围盒，供进度条与封面左右平齐。
     pub fn cover_display_bounds(&self, cover_rect: Rect) -> Rect {
         let aspect = if self.has_cover() {
             self.cover_aspect
@@ -161,7 +158,7 @@ impl AvatarCache {
         bounds
     }
 
-    /// Compute strictly proportional, centered Kitty placement for the Album Cover.
+    /// 计算播放页专辑封面的等比居中 Kitty 放置参数。
     pub fn fit_cover_placement(&self, cover_rect: Rect) -> Option<KittyPlacement> {
         if self.cover_png_b64.is_empty() {
             return None;
@@ -173,7 +170,7 @@ impl AvatarCache {
         )
     }
 
-    /// Synchronize Kitty Graphics Protocol placement right after `terminal.draw(...)`.
+    /// 在 ratatui 绘制完成后同步 Kitty 图像图层。
     pub fn sync_kitty<W: Write>(&mut self, out: &mut W, desired: Option<KittyPlacement>) {
         if !self.kitty_supported {
             return;
@@ -327,7 +324,8 @@ fn fit_proportional_placement(
     })
 }
 
-fn query_cell_aspect() -> f64 {
+/// 读取终端真实字符像素宽高比，不支持时回退 2.0。
+pub fn query_cell_aspect() -> f64 {
     if let Ok(ws) = crossterm::terminal::window_size() {
         if ws.width > 0 && ws.height > 0 && ws.columns > 0 && ws.rows > 0 {
             let cw = ws.width as f64 / ws.columns as f64;

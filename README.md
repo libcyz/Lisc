@@ -8,12 +8,12 @@
 
 ## 安装
 
-**Linux (x86_64) / macOS (Apple Silicon M 系列)**：
+**Linux (x86_64) / macOS (Apple Silicon)**：
 ```bash
 curl -fsSL https://raw.githubusercontent.com/libcyz/Lisc/main/install.sh | sh
 ```
 
-**Windows (x86_64, PowerShell)**：
+**Windows (PowerShell)**：
 ```powershell
 irm https://raw.githubusercontent.com/libcyz/Lisc/main/install.ps1 | iex
 ```

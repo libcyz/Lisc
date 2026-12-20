@@ -48,8 +48,6 @@ pub struct Playlist {
     pub id: i64,
     pub name: String,
     pub track_count: u64,
-    #[allow(dead_code)]
-    pub creator: String,
 }
 
 #[derive(Debug, Clone)]
@@ -76,7 +74,7 @@ impl PlayMode {
         }
     }
 
-    /// 4-char fixed-width retro deck LED badge for the Home console.
+    /// 返回 4 字符等宽播放模式标签，用于主页和播放页状态位。
     pub fn badge(&self) -> &'static str {
         match self {
             PlayMode::ListLoop => "LOOP",
