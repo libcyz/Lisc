@@ -31,6 +31,16 @@ const SUB_DIVIDER: Color = Color::Rgb(62, 58, 92); // muted #857BC1 hairline
 const SELECT_BG: Color = Color::Rgb(28, 25, 42); // subtle dark violet row highlight
 const ERROR_ROSE: Color = Color::Rgb(224, 96, 112);
 
+/// Distinct color per play mode so `[LOOP]` / `[1-LP]` / `[SHUF]` / `[SEQ ]` are instant to tell apart.
+fn play_mode_color(mode: PlayMode) -> Color {
+    match mode {
+        PlayMode::ListLoop => PHOSPHOR_GREEN,          // #4FD18B emerald green
+        PlayMode::SingleLoop => Color::Rgb(245, 183, 79), // #F5B74F warm amber gold
+        PlayMode::Shuffle => Color::Rgb(166, 136, 250),   // #A688FA luminous violet
+        PlayMode::Ordered => Color::Rgb(79, 209, 232),    // #4FD1E8 electric cyan
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferKind {
     Home,
@@ -1357,11 +1367,15 @@ fn render_console_pane(f: &mut Frame, app: &App, area: Rect) {
     }
 
     // Line 6: Idle `[######] Music Listener {username}.node.1 is active.`
-    //         Playing/Paused `[LOOP]` / `[1-LP]` / `[SHUF]` / `[SEQ ]` LED mode badge
+    //         Playing/Paused `[LOOP]` / `[1-LP]` / `[SHUF]` / `[SEQ ]` with distinct mode colors
+    let mode_style = Style::default()
+        .fg(play_mode_color(app.play_mode))
+        .bg(PURE_BLACK)
+        .add_modifier(Modifier::BOLD);
     let (badge_text, badge_style, status_tail) = match &app.now_playing {
         Some(t) if app.playback_state == PlaybackState::Playing => (
             app.play_mode.badge(),
-            green,
+            mode_style,
             format!(
                 "] ▶ {} ({}/{})",
                 t.display_title(),
@@ -1371,12 +1385,12 @@ fn render_console_pane(f: &mut Frame, app: &App, area: Rect) {
         ),
         Some(t) if app.playback_state == PlaybackState::Paused => (
             app.play_mode.badge(),
-            purple,
+            mode_style,
             format!("] ⏸ {} (paused)", t.display_title()),
         ),
         Some(t) => (
             app.play_mode.badge(),
-            purple,
+            mode_style,
             format!("] … {}", t.display_title()),
         ),
         None => (
@@ -1898,14 +1912,16 @@ fn render_album_view(f: &mut Frame, app: &mut App, area: Rect) {
     ]);
     f.render_widget(Paragraph::new(left_top), top_rect);
 
-    let badge_color = if app.playback_state == PlaybackState::Playing {
-        PHOSPHOR_GREEN
-    } else {
-        CARD_PURPLE
-    };
+    let badge_color = play_mode_color(app.play_mode);
     let right_top = Line::from(vec![
         Span::styled("[", Style::default().fg(CONSOLE_DIM).bg(text_bg)),
-        Span::styled(app.play_mode.badge(), Style::default().fg(badge_color).bg(text_bg)),
+        Span::styled(
+            app.play_mode.badge(),
+            Style::default()
+                .fg(badge_color)
+                .bg(text_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(
             format!(
                 "]  ·  VOL {}%  ·  {}  ·  q back",
@@ -2047,14 +2063,17 @@ fn render_album_cover_pane(f: &mut Frame, app: &mut App, area: Rect, text_bg: Co
 
     let footer_rows: u16 = 3;
     let cover_box_h = area.height.saturating_sub(footer_rows + 1).max(3);
+    // Reserve right room for `  00:00/00:00` (13 cols) when pane is wide so cover + bar + time fit cleanly
+    let time_reserve: u16 = if area.width >= 34 { 13 } else { 0 };
     let cover_rect = Rect::new(
         area.x + 2,
         area.y + 1,
-        area.width.saturating_sub(4),
+        area.width.saturating_sub(4 + time_reserve).max(8),
         cover_box_h,
     );
 
-    if app.avatar.has_cover() {
+    let cover_bounds = if app.avatar.has_cover() {
+        let bounds = app.avatar.cover_display_bounds(cover_rect);
         if app.avatar.uses_kitty() && app.minibuffer == MinibufferMode::Inactive {
             app.kitty_placement = app.avatar.fit_cover_placement(cover_rect);
         } else {
@@ -2071,6 +2090,7 @@ fn render_album_cover_pane(f: &mut Frame, app: &mut App, area: Rect, text_bg: Co
                 );
             }
         }
+        bounds
     } else {
         let box_h = cover_rect.height.min(9);
         let box_w = (box_h * 2).min(cover_rect.width);
@@ -2088,10 +2108,11 @@ fn render_album_cover_pane(f: &mut Frame, app: &mut App, area: Rect, text_bg: Co
                 .alignment(Alignment::Center),
             Rect::new(bx + 1, note_y, box_w.saturating_sub(2), 1),
         );
-    }
+        ph_rect
+    };
 
-    // Track title directly under cover art: `♪ {Song} - {Artist} ♪`
-    let title_y = cover_rect.y + cover_rect.height + 1;
+    // Track title centered directly under the album cover: `♪ {Song} - {Artist} ♪`
+    let title_y = cover_bounds.y + cover_bounds.height + 1;
     if title_y < area.y + area.height {
         let title_text = match &app.now_playing {
             Some(t) => format!("♪ {} ♪", t.display_title()),
@@ -2103,13 +2124,19 @@ fn render_album_cover_pane(f: &mut Frame, app: &mut App, area: Rect, text_bg: Co
                 .fg(Color::Rgb(230, 228, 222))
                 .bg(text_bg),
         ));
-        f.render_widget(
-            Paragraph::new(line).alignment(Alignment::Center),
-            Rect::new(area.x + 1, title_y, area.width.saturating_sub(2), 1),
+        let title_area = Rect::new(
+            cover_bounds.x,
+            title_y,
+            (area.x + area.width)
+                .saturating_sub(cover_bounds.x)
+                .min(cover_bounds.width.max(24)),
+            1,
         );
+        f.render_widget(Paragraph::new(line).alignment(Alignment::Center), title_area);
     }
 
-    // Single progress bar + compact `00:01/03:26` directly under the album cover & song title
+    // Progress bar strictly flush with album cover edges (`cover_bounds.x .. cover_bounds.x + cover_bounds.width`),
+    // followed immediately by `  00:01/03:26` to its right!
     let bar_y = title_y + 1;
     if bar_y < area.y + area.height && app.now_playing.is_some() {
         let time_label = format!(
@@ -2117,10 +2144,7 @@ fn render_album_cover_pane(f: &mut Frame, app: &mut App, area: Rect, text_bg: Co
             format_mmss(app.position_secs),
             format_mmss(app.duration_secs)
         );
-        let bar_w = area
-            .width
-            .saturating_sub((time_label.len() + 8) as u16)
-            .clamp(8, 28) as usize;
+        let bar_w = cover_bounds.width.max(4) as usize;
         let ratio = if app.duration_secs > 0.1 {
             (app.position_secs / app.duration_secs).clamp(0.0, 1.0)
         } else {
@@ -2133,18 +2157,26 @@ fn render_album_cover_pane(f: &mut Frame, app: &mut App, area: Rect, text_bg: Co
         } else {
             CARD_PURPLE
         };
+
+        let bar_rect = Rect::new(cover_bounds.x, bar_y, cover_bounds.width, 1);
         let bar_line = Line::from(vec![
             Span::styled("━".repeat(filled), Style::default().fg(state_color).bg(text_bg)),
             Span::styled("─".repeat(empty), Style::default().fg(SUB_DIVIDER).bg(text_bg)),
-            Span::styled(
-                format!("  {time_label}"),
-                Style::default().fg(CONSOLE_SOFT).bg(text_bg),
-            ),
         ]);
-        f.render_widget(
-            Paragraph::new(bar_line).alignment(Alignment::Center),
-            Rect::new(area.x + 1, bar_y, area.width.saturating_sub(2), 1),
-        );
+        f.render_widget(Paragraph::new(bar_line), bar_rect);
+
+        let time_x = cover_bounds.x + cover_bounds.width + 2;
+        let area_right = area.x + area.width;
+        if time_x < area_right {
+            let time_rect = Rect::new(time_x, bar_y, area_right - time_x, 1);
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    time_label,
+                    Style::default().fg(CONSOLE_SOFT).bg(text_bg),
+                )),
+                time_rect,
+            );
+        }
     }
 }
 
@@ -2240,6 +2272,19 @@ mod tests {
         assert!(render_to_string(&mut app, 100, 42).contains("[SHUF]"));
         app.handle_key_event(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
         assert!(render_to_string(&mut app, 100, 42).contains("[SEQ ]"));
+
+        // Verify all 4 play modes have distinct colors
+        let colors = [
+            play_mode_color(PlayMode::ListLoop),
+            play_mode_color(PlayMode::SingleLoop),
+            play_mode_color(PlayMode::Shuffle),
+            play_mode_color(PlayMode::Ordered),
+        ];
+        for i in 0..colors.len() {
+            for j in (i + 1)..colors.len() {
+                assert_ne!(colors[i], colors[j], "play mode colors must be distinct");
+            }
+        }
 
         // Global `v` enters Album / sowon2 playing view from anywhere; `q` returns to previous buffer
         app.handle_key_event(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));

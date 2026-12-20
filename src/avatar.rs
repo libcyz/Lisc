@@ -149,6 +149,18 @@ impl AvatarCache {
         fit_proportional_placement(upper_rect, self.png_aspect, KittyTarget::Lain)
     }
 
+    /// Compute exact display bounds `(x, y, w, h)` of the proportionally fitted Album Cover
+    /// inside `cover_rect` (used to align the progress bar flush with the album cover!).
+    pub fn cover_display_bounds(&self, cover_rect: Rect) -> Rect {
+        let aspect = if self.has_cover() {
+            self.cover_aspect
+        } else {
+            1.0
+        };
+        let (_, bounds) = compute_proportional_bounds(cover_rect, aspect);
+        bounds
+    }
+
     /// Compute strictly proportional, centered Kitty placement for the Album Cover.
     pub fn fit_cover_placement(&self, cover_rect: Rect) -> Option<KittyPlacement> {
         if self.cover_png_b64.is_empty() {
@@ -275,19 +287,12 @@ impl AvatarCache {
     }
 }
 
-fn fit_proportional_placement(
-    rect: Rect,
-    img_aspect: f64,
-    target: KittyTarget,
-) -> Option<KittyPlacement> {
-    if rect.width < 4 || rect.height < 2 {
-        return None;
-    }
+fn compute_proportional_bounds(rect: Rect, img_aspect: f64) -> (KittyScaleAxis, Rect) {
     let cell_aspect = query_cell_aspect();
     let cols_per_row = img_aspect * cell_aspect;
 
     let max_w = rect.width.saturating_sub(2).max(1) as f64;
-    let max_h = rect.height as f64;
+    let max_h = rect.height.max(1) as f64;
 
     let width_if_full_height = max_h * cols_per_row;
     let (placed_w, placed_h, axis) = if width_if_full_height <= max_w {
@@ -302,7 +307,24 @@ fn fit_proportional_placement(
 
     let x = rect.x + rect.width.saturating_sub(placed_w) / 2;
     let y = rect.y + rect.height.saturating_sub(placed_h) / 2;
-    Some(KittyPlacement { x, y, axis, target })
+    (axis, Rect::new(x, y, placed_w, placed_h))
+}
+
+fn fit_proportional_placement(
+    rect: Rect,
+    img_aspect: f64,
+    target: KittyTarget,
+) -> Option<KittyPlacement> {
+    if rect.width < 4 || rect.height < 2 {
+        return None;
+    }
+    let (axis, bounds) = compute_proportional_bounds(rect, img_aspect);
+    Some(KittyPlacement {
+        x: bounds.x,
+        y: bounds.y,
+        axis,
+        target,
+    })
 }
 
 fn query_cell_aspect() -> f64 {
