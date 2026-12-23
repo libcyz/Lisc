@@ -16,6 +16,8 @@ type BoxedReader = Box<dyn AsyncRead + Unpin + Send>;
 
 /// 基于外部 mpv 守护进程与 JSON IPC 的默认音频后端。
 pub struct MpvPlayer {
+    /// 串行化启动与关闭，防止并发命令同时拉起多个 mpv 进程。
+    start_lock: Mutex<()>,
     child: Mutex<Option<Child>>,
     ipc_endpoint: String,
     writer: Mutex<Option<BoxedWriter>>,
@@ -42,6 +44,7 @@ impl MpvPlayer {
         let ipc_endpoint = format!(r"\\.\pipe\lisc-mpv-{pid}");
 
         Self {
+            start_lock: Mutex::new(()),
             child: Mutex::new(None),
             ipc_endpoint,
             writer: Mutex::new(None),
@@ -68,8 +71,14 @@ impl MpvPlayer {
         }
     }
 
-    /// 懒启动 mpv 守护进程并订阅播放属性事件。
+    /// 懒启动 mpv 守护进程并订阅播放属性，双检锁保证整个启动过程只执行一次。
     pub async fn ensure_started(&self) -> Result<()> {
+        if self.writer.lock().await.is_some() {
+            return Ok(());
+        }
+
+        // 持有启动锁覆盖检查、拉起与握手全过程，避免并发命令启动多个 mpv
+        let _start_guard = self.start_lock.lock().await;
         if self.writer.lock().await.is_some() {
             return Ok(());
         }
@@ -154,12 +163,18 @@ impl AudioBackend for MpvPlayer {
     async fn load(&self, target: &str, media_title: &str) -> Result<()> {
         self.send_command(json!({ "command": ["loadfile", target, "replace"] }))
             .await?;
-        let _ = self
+        if let Err(e) = self
             .send_command(json!({ "command": ["set_property", "media-title", media_title] }))
-            .await;
-        let _ = self
+            .await
+        {
+            crate::log::warn("mpv", format!("set media-title failed: {e}"));
+        }
+        if let Err(e) = self
             .send_command(json!({ "command": ["set_property", "pause", false] }))
-            .await;
+            .await
+        {
+            crate::log::warn("mpv", format!("unpause failed: {e}"));
+        }
         Ok(())
     }
 
@@ -189,13 +204,20 @@ impl AudioBackend for MpvPlayer {
     }
 
     async fn shutdown(&self) {
+        let _start_guard = self.start_lock.lock().await;
         if let Some(mut w) = self.writer.lock().await.take() {
-            let _ = w.write_all(b"{\"command\":[\"quit\"]}\n").await;
+            if let Err(e) = w.write_all(b"{\"command\":[\"quit\"]}\n").await {
+                crate::log::warn("mpv", format!("quit write failed: {e}"));
+            }
             let _ = w.flush().await;
         }
         if let Some(mut child) = self.child.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-            let _ = child.kill().await;
+            if tokio::time::timeout(Duration::from_millis(500), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+            }
         }
         #[cfg(unix)]
         let _ = std::fs::remove_file(&self.ipc_endpoint);
@@ -231,59 +253,87 @@ fn spawn_ipc_event_loop(read_half: BoxedReader, tx: UnboundedSender<BackendEvent
                 continue;
             };
 
-            match event {
+            let send_ok = match event {
                 "property-change" => match val.get("name").and_then(Value::as_str).unwrap_or("") {
-                    "time-pos" => {
-                        if let Some(pos) = val.get("data").and_then(Value::as_f64) {
-                            let _ = tx.send(BackendEvent::PlaybackProgress {
+                    "time-pos" => val
+                        .get("data")
+                        .and_then(Value::as_f64)
+                        .map(|pos| {
+                            tx.send(BackendEvent::PlaybackProgress {
                                 position_secs: pos.max(0.0),
                                 duration_secs: last_duration,
-                            });
-                        }
-                    }
+                            })
+                            .is_ok()
+                        })
+                        .unwrap_or(true),
                     "duration" => {
                         if let Some(dur) = val.get("data").and_then(Value::as_f64) {
                             last_duration = Some(dur.max(0.0));
                         }
+                        true
                     }
-                    "pause" => {
-                        if let Some(paused) = val.get("data").and_then(Value::as_bool) {
+                    "pause" => val
+                        .get("data")
+                        .and_then(Value::as_bool)
+                        .map(|paused| {
                             let state = if paused {
                                 PlaybackState::Paused
                             } else {
                                 PlaybackState::Playing
                             };
-                            let _ = tx.send(BackendEvent::PlaybackStateChanged(state));
-                        }
-                    }
-                    "volume" => {
-                        if let Some(vol) = val.get("data").and_then(Value::as_f64) {
-                            let _ = tx.send(BackendEvent::VolumeChanged(vol.round() as i64));
-                        }
-                    }
-                    _ => {}
+                            tx.send(BackendEvent::PlaybackStateChanged(state)).is_ok()
+                        })
+                        .unwrap_or(true),
+                    "volume" => val
+                        .get("data")
+                        .and_then(Value::as_f64)
+                        .map(|vol| tx.send(BackendEvent::VolumeChanged(vol.round() as i64)).is_ok())
+                        .unwrap_or(true),
+                    _ => true,
                 },
-                "file-loaded" => {
-                    let _ = tx.send(BackendEvent::PlaybackStateChanged(PlaybackState::Playing));
-                }
+                "file-loaded" => tx
+                    .send(BackendEvent::PlaybackStateChanged(PlaybackState::Playing))
+                    .is_ok(),
                 "end-file" => match val.get("reason").and_then(Value::as_str).unwrap_or("") {
-                    "eof" => {
-                        let _ = tx.send(BackendEvent::TrackEndedEof);
-                    }
-                    "stop" => {
-                        let _ = tx.send(BackendEvent::PlaybackStateChanged(PlaybackState::Stopped));
-                    }
+                    "eof" => tx.send(BackendEvent::TrackEndedEof).is_ok(),
+                    "stop" => tx
+                        .send(BackendEvent::PlaybackStateChanged(PlaybackState::Stopped))
+                        .is_ok(),
                     "error" => {
                         let detail = val
                             .get("file_error")
                             .and_then(Value::as_str)
                             .unwrap_or("mpv playback error");
-                        let _ = tx.send(BackendEvent::TrackPlayError(detail.to_string()));
+                        tx.send(BackendEvent::TrackPlayError(detail.to_string())).is_ok()
                     }
-                    _ => {}
+                    _ => true,
                 },
-                _ => {}
+                _ => true,
+            };
+
+            if !send_ok {
+                break;
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn test_concurrent_ensure_started_serialized() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mpv = std::sync::Arc::new(MpvPlayer::new(
+            "nonexistent-mpv-binary-for-lock-test".to_string(),
+            16,
+            50,
+            tx,
+        ));
+        let (r1, r2) = tokio::join!(mpv.ensure_started(), mpv.ensure_started());
+        assert!(r1.is_err());
+        assert!(r2.is_err());
+    }
 }

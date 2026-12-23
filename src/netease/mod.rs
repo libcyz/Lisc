@@ -623,8 +623,9 @@ impl NeteaseClient {
             801 => Ok(QrPollStatus::WaitingScan),
             802 => Ok(QrPollStatus::WaitingConfirm),
             803 => {
-                // Persist newly acquired MUSIC_U / __csrf cookies immediately
-                let _ = self.save_cookies();
+                if let Err(e) = self.save_cookies() {
+                    crate::log::warn("cookie", format!("save after QR login failed: {e}"));
+                }
                 Ok(QrPollStatus::Success)
             }
             _ => Ok(QrPollStatus::Unknown(code, msg)),

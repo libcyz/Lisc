@@ -2,6 +2,7 @@ mod avatar;
 mod config;
 mod keymap;
 mod local;
+mod log;
 mod login_web;
 mod lyric;
 mod model;

@@ -207,7 +207,9 @@ pub async fn start_web_qr_login(
                         let st = Arc::clone(&srv_state);
                         let cl = srv_client.clone();
                         tokio::spawn(async move {
-                            let _ = handle_http_conn(stream, st, cl).await;
+                            if let Err(e) = handle_http_conn(stream, st, cl).await {
+                                crate::log::warn("login_web", e);
+                            }
                         });
                     }
                 }

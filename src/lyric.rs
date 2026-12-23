@@ -125,4 +125,31 @@ mod tests {
         assert_eq!(active_line_index(&lines, 13.0), Some(1));
         assert_eq!(active_line_index(&lines, 31.0), Some(2));
     }
+
+    #[test]
+    fn test_lrc_edge_cases_and_local_sidecar() {
+        // 乱序时间戳、3位毫秒、冒号毫秒、空文本与非时间标签应正确处理
+        let raw = "[ar:Artist]\n[00:20:50]Later\n[00:02.125]First\n[00:05.00]   \n";
+        let lines = parse_lrc(raw, None);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "First");
+        assert!((lines[0].time_secs - 2.125).abs() < 1e-6);
+        assert_eq!(lines[1].text, "Later");
+        assert!((lines[1].time_secs - 20.5).abs() < 1e-6);
+
+        // 首行之前应停在 0，末行之后应停在最后一行，空歌词返回 None
+        assert_eq!(active_line_index(&lines, 0.0), Some(0));
+        assert_eq!(active_line_index(&lines, 999.0), Some(1));
+        assert_eq!(active_line_index(&[], 5.0), None);
+
+        // 本地同目录 .lrc 文件读取测试
+        let dir = std::env::temp_dir().join(format!("lisc-lrc-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let audio = dir.join("track.flac");
+        fs::write(dir.join("track.lrc"), "[00:01.00]Local Lyric\n").unwrap();
+        let loaded = load_local_lrc(&audio).expect("sidecar lrc should load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].text, "Local Lyric");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

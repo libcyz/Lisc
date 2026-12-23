@@ -14,7 +14,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use crate::avatar::query_cell_aspect;
-use audio_tap::AudioTap;
+use audio_tap::{AudioTap, PcmRing};
 use dsp::{
     amp, blend_circle_u8, blend_pixel_u8, build_circle_lut_u8, compute_log_bin_count,
     default_sowon2_palette, fft, halton, hue_stretch, sample_circle_lut_u8, Complex,
@@ -102,9 +102,10 @@ struct CircleDraw {
 
 /// 60 FPS 音频频谱发光球可视化引擎，结合 Tsoding musializer、hue_stretch 与 blob.rs。
 pub struct Musializer {
-    shared_pcm: Arc<Mutex<Vec<f32>>>,
+    shared_pcm: Arc<Mutex<PcmRing>>,
     tap: Option<AudioTap>,
 
+    pcm_scratch: Box<[f32; FFT_SIZE]>,
     hann_win: Vec<f32>,
     in_win: Vec<f32>,
     out_raw: Vec<Complex>,
@@ -162,8 +163,9 @@ impl Musializer {
             .collect();
 
         Self {
-            shared_pcm: Arc::new(Mutex::new(vec![0.0; FFT_SIZE])),
+            shared_pcm: Arc::new(Mutex::new(PcmRing::new())),
             tap: None,
+            pcm_scratch: vec![0.0f32; FFT_SIZE].into_boxed_slice().try_into().unwrap(),
             hann_win,
             in_win: vec![0.0; FFT_SIZE],
             out_raw: vec![Complex::default(); FFT_SIZE],
@@ -204,7 +206,7 @@ impl Musializer {
             tap.stop();
         }
         if let Ok(mut guard) = self.shared_pcm.lock() {
-            guard.fill(0.0);
+            guard.clear();
         }
     }
 
@@ -214,13 +216,14 @@ impl Musializer {
     }
 
     fn compute_fft_log(&mut self) {
-        let pcm = match self.shared_pcm.lock() {
-            Ok(g) => g.clone(),
-            Err(_) => vec![0.0; FFT_SIZE],
-        };
+        if let Ok(guard) = self.shared_pcm.lock() {
+            guard.copy_ordered(&mut self.pcm_scratch);
+        } else {
+            self.pcm_scratch.fill(0.0);
+        }
 
         // 对非静音信号做自动 RMS 增益补偿，防止调低系统音量后高频丢失
-        let energy_sum: f32 = pcm.iter().map(|&s| s * s).sum();
+        let energy_sum: f32 = self.pcm_scratch.iter().map(|&s| s * s).sum();
         let rms = (energy_sum / FFT_SIZE as f32).sqrt();
         let gain = if rms > 1e-4 {
             (0.24 / rms).clamp(1.0, 14.0)
@@ -229,7 +232,7 @@ impl Musializer {
         };
 
         for i in 0..FFT_SIZE {
-            self.in_win[i] = pcm[i] * gain * self.hann_win[i];
+            self.in_win[i] = self.pcm_scratch[i] * gain * self.hann_win[i];
         }
 
         fft(&self.in_win, &mut self.out_raw);
@@ -859,17 +862,19 @@ mod tests {
         viz.set_cover_palette(Some(&cover));
 
         {
-            let mut pcm = viz.shared_pcm.lock().unwrap();
             let mut seed = 1234567u32;
-            for i in 0..FFT_SIZE {
-                let t = i as f32 / 44100.0;
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let white = (seed as f32 / u32::MAX as f32) * 2.0 - 1.0;
-                pcm[i] = 0.25 * (TAU * 90.0 * t).sin()
-                    + 0.20 * (TAU * 260.0 * t).sin()
-                    + 0.14 * (TAU * 720.0 * t).sin()
-                    + 0.08 * white;
-            }
+            let samples: Vec<f32> = (0..FFT_SIZE)
+                .map(|i| {
+                    let t = i as f32 / 44100.0;
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let white = (seed as f32 / u32::MAX as f32) * 2.0 - 1.0;
+                    0.25 * (TAU * 90.0 * t).sin()
+                        + 0.20 * (TAU * 260.0 * t).sin()
+                        + 0.14 * (TAU * 720.0 * t).sin()
+                        + 0.08 * white
+                })
+                .collect();
+            viz.shared_pcm.lock().unwrap().push_samples(&samples);
         }
 
         for _ in 0..30 {

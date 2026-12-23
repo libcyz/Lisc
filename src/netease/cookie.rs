@@ -284,4 +284,34 @@ mod tests {
 
         let _ = fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn test_cookie_import_overwrite_and_bad_file_resilience() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lisc-cookie-edge-{}.json",
+            std::process::id()
+        ));
+        // 损坏的 JSON 文件不应导致崩溃，应回退为空 CookieStore
+        fs::write(&tmp, "not-valid-json{{{").unwrap();
+        let mut store = CookieStore::load_or_empty(tmp.clone());
+        assert!(store.get("MUSIC_U").is_none());
+        assert!(!store.has_login_cookie());
+        assert_eq!(store.cookie_header_for_music163(&[]), "");
+
+        // 导入非法与混合格式字符串，仅保留有效键值并支持 Set-Cookie 覆盖
+        assert_eq!(store.merge_cookie_string("   ; = ; bad "), 0);
+        assert_eq!(store.merge_cookie_string("MUSIC_U=old_tok; __csrf=abc; os=pc"), 3);
+        assert!(store.has_login_cookie());
+        assert_eq!(store.get("MUSIC_U").as_deref(), Some("old_tok"));
+
+        let changed = store.merge_set_cookie_headers(["MUSIC_U=new_tok; Path=/; HttpOnly"]);
+        assert!(changed);
+        assert_eq!(store.get("MUSIC_U").as_deref(), Some("new_tok"));
+        let hdr = store.cookie_header_for_music163(&[("appver", "8.0")]);
+        assert!(hdr.contains("MUSIC_U=new_tok"));
+        assert!(hdr.contains("appver=8.0"));
+        assert!(!hdr.contains("old_tok"));
+
+        let _ = fs::remove_file(&tmp);
+    }
 }
