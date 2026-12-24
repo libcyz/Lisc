@@ -344,7 +344,7 @@ fn vs_stem(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
 @fragment
 fn fs_stem(in: VsOut) -> @location(0) vec4<f32> {
     let dx = abs(in.local.x);
-    let cov = clamp(1.0 - max(dx - in.extra, 0.0) / 0.95, 0.0, 1.0);
+    let cov = clamp(1.0 - max(dx - in.extra, 0.0) / 0.65, 0.0, 1.0);
     if (cov <= 0.001) { discard; }
     return vec4<f32>(to_output(in.color), cov);
 }
@@ -364,7 +364,7 @@ fn vs_smear(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     let s = vec2<f32>(o.smear_x * w, h - o.smear_y * h);
     let v = s - b;
     let len = length(v);
-    let half_w = cell_w * 1.5 * sqrt(o.radius_t);
+    let half_w = cell_w * 1.18 * sqrt(o.radius_t);
     if (len < 1.2 || half_w < 0.8) {
         out.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
         return out;
@@ -386,8 +386,8 @@ fn vs_smear(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
 fn fs_smear(in: VsOut) -> @location(0) vec4<f32> {
     let d = 0.5 * length(in.local);
     if (d >= 0.5) { discard; }
-    let s = max(d - 0.30, 0.0);
-    let f = pow(clamp(1.0 - s / 0.20, 0.0, 1.0), 3.0);
+    let s = max(d - 0.24, 0.0);
+    let f = pow(clamp(1.0 - s / 0.26, 0.0, 1.0), 3.5);
     let alpha = min(1.5 * f, 1.0);
     if (alpha <= 0.002) { discard; }
     let col = min(in.color * (1.0 + 0.5 * f), vec3<f32>(1.0));
@@ -410,12 +410,12 @@ fn vs_orb(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) ->
         out.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
         return out;
     }
-    // 按物理像素等比半径展开四边形（裁剪在 HALO_END=0.34 外圈，完全正圆不拉伸）
-    let vis_r = r * 0.68;
+    // 按物理像素等比半径展开四边形（裁剪在 HALO_END=0.20 外圈，完全正圆不拉伸）
+    let vis_r = r * 0.40;
     let uv = quad_uv(vid);
     let center = vec2<f32>(o.ball_x * w, h - o.ball_y * h);
     out.pos = px_to_ndc(center + uv * vis_r);
-    out.local = uv * 0.34;
+    out.local = uv * 0.20;
     out.color = o.color.rgb;
     out.extra = 0.0;
     return out;
@@ -423,20 +423,20 @@ fn vs_orb(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) ->
 
 @fragment
 fn fs_orb(in: VsOut) -> @location(0) vec4<f32> {
-    const CORE_R: f32 = 0.112;
-    const EDGE_W: f32 = 0.022;
-    const HALO_END: f32 = 0.34;
+    const CORE_R: f32 = 0.118;
+    const EDGE_W: f32 = 0.007;
+    const HALO_END: f32 = 0.20;
 
     let d = length(in.local);
     if (d >= HALO_END) { discard; }
     let body = 1.0 - smoothstep(CORE_R, CORE_R + EDGE_W, d);
     let halo_t = clamp(1.0 - max(d - CORE_R, 0.0) / (HALO_END - CORE_R), 0.0, 1.0);
-    let halo = 0.42 * pow(halo_t, 3.2);
+    let halo = 0.14 * pow(halo_t, 3.0);
     let alpha = clamp(max(body, halo), 0.0, 1.0);
     if (alpha <= 0.002) { discard; }
 
     let center = max(1.0 - pow(d / (CORE_R + EDGE_W), 2.0), 0.0);
-    let boost = 1.0 + 0.50 * center + 0.12 * halo;
+    let boost = 1.0 + 0.35 * center + 0.06 * halo;
     let col = min(in.color * boost, vec3<f32>(1.0));
     return vec4<f32>(to_output(col), alpha);
 }

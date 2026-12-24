@@ -13,7 +13,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
-use crate::avatar::query_cell_aspect;
+use crate::avatar::{query_cell_aspect, query_rect_pixel_size};
 pub use dsp::MAX_BINS;
 pub use pcm_ring::PcmRing;
 
@@ -22,18 +22,19 @@ pub type SharedPcm = Arc<Mutex<PcmRing>>;
 use dsp::{
     amp, blend_circle_u8, blend_pixel_u8, build_circle_lut_u8, build_orb_lut_u8,
     compute_log_bin_count, default_sowon2_palette, fft, halton, hue_stretch, sample_circle_lut_u8,
-    Complex, CIRCLE_LUT_LEN, FFT_SIZE, ORB_HALO_END,
+    sample_orb_lut_u8, Complex, CIRCLE_LUT_LEN, FFT_SIZE, ORB_HALO_END, ORB_MAX_D2,
 };
 
-const PIXEL_W: usize = 1280;
-const PIXEL_H: usize = 720;
+const DEFAULT_FB_W: usize = 1280;
+const DEFAULT_FB_H: usize = 720;
+const MAX_FB_W: usize = 1920;
+const MAX_FB_H: usize = 1080;
 const KITTY_VIZ_BASE_ID: u32 = 8000;
 const RASTER_STRIPES: usize = 8;
 const BG_U8: u8 = 21;
 
-/// 球体光晕外圈 alpha 归零的可见半径裁剪比例与距离平方上限，用于跳过纯黑像素计算。
+/// 球体光晕外圈 alpha 归零的可见半径裁剪比例，用于跳过纯黑像素计算。
 const CIRCLE_VIS_RATIO: f32 = ORB_HALO_END * 2.0;
-const ORB_MAX_D2: f32 = ORB_HALO_END * ORB_HALO_END;
 
 /// 暂停漂浮时任意两颗球体在等比空间中的最小间距。
 const MIN_FLOAT_DIST: f32 = 0.068;
@@ -149,6 +150,8 @@ pub struct Musializer {
     smears_scratch: Vec<SmearDraw>,
     circles_scratch: Vec<CircleDraw>,
     rgb_out: Vec<u8>,
+    fb_w: usize,
+    fb_h: usize,
 
     kitty_seq: u64,
     active_kitty_id: Option<u32>,
@@ -211,13 +214,15 @@ impl Musializer {
             palette: default_sowon2_palette(m),
             was_playing: false,
             resume_elapsed: None,
-            smear_lut: build_circle_lut_u8(0.30, 3.0),
+            smear_lut: build_circle_lut_u8(0.24, 3.5),
             circle_lut: build_orb_lut_u8(),
             bars_scratch: Vec::new(),
             smears_scratch: Vec::new(),
             circles_scratch: Vec::new(),
-            // 720p 帧缓冲按需分配并在离开播放页时释放，避免常驻 2.76 MB 内存
+            // 帧缓冲按需分配并在离开播放页时释放，避免常驻内存
             rgb_out: Vec::new(),
+            fb_w: DEFAULT_FB_W,
+            fb_h: DEFAULT_FB_H,
             kitty_seq: 0,
             active_kitty_id: None,
             last_kitty_rect: None,
@@ -471,7 +476,7 @@ impl Musializer {
 
     /// 在等比画面空间内做多轮位置松弛，保证任意两颗漂浮球体间距不小于 MIN_FLOAT_DIST。
     fn enforce_min_float_distance(&mut self, m: usize) {
-        let canvas_aspect = ((PIXEL_W as f32) / (PIXEL_H as f32)) * self.aspect_x_scale.max(0.55);
+        let canvas_aspect = ((self.fb_w as f32) / (self.fb_h as f32)) * self.aspect_x_scale.max(0.55);
         let inv_aspect = 1.0 / canvas_aspect;
         let min_d2 = MIN_FLOAT_DIST * MIN_FLOAT_DIST;
 
@@ -580,15 +585,17 @@ impl Musializer {
         }
     }
 
-    /// 预计算三层几何体并用 8 条带多线程并行光栅化到 720p RGB8 缓冲。
+    /// 预计算三层几何体并用 8 条带多线程并行光栅化到自适应高清 RGB8 缓冲。
     fn rasterize_pixels(&mut self) {
-        let needed = PIXEL_W * PIXEL_H * 3;
+        let fb_w = self.fb_w;
+        let fb_h = self.fb_h;
+        let needed = fb_w * fb_h * 3;
         if self.rgb_out.len() != needed {
             self.rgb_out.resize(needed, BG_U8);
         }
         let m = self.m.max(1);
-        let w = PIXEL_W as f32;
-        let h = PIXEL_H as f32;
+        let w = fb_w as f32;
+        let h = fb_h as f32;
         let cell_width = w / (m as f32);
         let ax_scale = self.aspect_x_scale.max(0.55);
         let inv_ax = 1.0 / ax_scale;
@@ -607,10 +614,10 @@ impl Musializer {
                 let cx = orb.home_x * w;
                 let start_y = h - orb.stem_y * h;
                 let t_thick = (orb.stem_y * 1.5).clamp(0.0, 1.0);
-                let half_thick = (cell_width / 3.0 * t_thick.sqrt() * 0.5).max(0.65);
+                let half_thick = (cell_width / 3.0 * t_thick.sqrt() * 0.5).max(0.75);
                 let y0 = (start_y.floor() as isize).max(0) as usize;
                 let x0 = ((cx - half_thick - 1.0).floor() as isize).max(0) as usize;
-                let x1 = ((cx + half_thick + 1.0).ceil() as isize).min((PIXEL_W - 1) as isize) as usize;
+                let x1 = ((cx + half_thick + 1.0).ceil() as isize).min((fb_w - 1) as isize) as usize;
                 self.bars_scratch.push(BarDraw {
                     cx,
                     half_thick,
@@ -635,7 +642,8 @@ impl Musializer {
             let vx = (sx - bx) * ax_scale;
             let vy = sy - by;
             let len = (vx * vx + vy * vy).sqrt();
-            let half_w = cell_width * 1.5 * t.sqrt();
+            // 拖尾半宽略窄于球体实心半径，避免运动时拖尾侧边溢出糊掉球体轮廓
+            let half_w = cell_width * 1.18 * t.sqrt();
 
             if len >= 1.2 && half_w >= 0.8 {
                 let ux = vx / len;
@@ -648,10 +656,10 @@ impl Musializer {
                 let ys = [by + hw_y, by - hw_y, sy + hw_y, sy - hw_y];
                 let x0 = (xs.into_iter().reduce(f32::min).unwrap().floor() as isize).max(0) as usize;
                 let x1 = (xs.into_iter().reduce(f32::max).unwrap().ceil() as isize)
-                    .min((PIXEL_W - 1) as isize) as usize;
+                    .min((fb_w - 1) as isize) as usize;
                 let y0 = (ys.into_iter().reduce(f32::min).unwrap().floor() as isize).max(0) as usize;
                 let y1 = (ys.into_iter().reduce(f32::max).unwrap().ceil() as isize)
-                    .min((PIXEL_H - 1) as isize) as usize;
+                    .min((fb_h - 1) as isize) as usize;
                 self.smears_scratch.push(SmearDraw {
                     bx,
                     by,
@@ -682,9 +690,9 @@ impl Musializer {
             let vis_rx = rx * CIRCLE_VIS_RATIO;
             let vis_ry = ry * CIRCLE_VIS_RATIO;
             let x0 = ((bx - vis_rx).floor() as isize).max(0) as usize;
-            let x1 = ((bx + vis_rx).ceil() as isize).min((PIXEL_W - 1) as isize) as usize;
+            let x1 = ((bx + vis_rx).ceil() as isize).min((fb_w - 1) as isize) as usize;
             let y0 = ((by - vis_ry).floor() as isize).max(0) as usize;
-            let y1 = ((by + vis_ry).ceil() as isize).min((PIXEL_H - 1) as isize) as usize;
+            let y1 = ((by + vis_ry).ceil() as isize).min((fb_h - 1) as isize) as usize;
             let two_rx = 2.0 * rx;
             self.circles_scratch.push(CircleDraw {
                 cx: bx,
@@ -702,8 +710,8 @@ impl Musializer {
             });
         }
 
-        let rows_per_stripe = PIXEL_H / RASTER_STRIPES;
-        let bytes_per_row = PIXEL_W * 3;
+        let rows_per_stripe = fb_h.div_ceil(RASTER_STRIPES);
+        let bytes_per_row = fb_w * 3;
         let smear_lut = &self.smear_lut;
         let circle_lut = &self.circle_lut;
         let bars_ref = &self.bars_scratch;
@@ -751,10 +759,26 @@ impl Musializer {
         }
 
         if self.last_kitty_rect != Some(rect) {
-            let cell_aspect = query_cell_aspect() as f32;
-            let real_rect_aspect = (rect.width as f32) / ((rect.height as f32) * cell_aspect);
-            let fb_aspect = (PIXEL_W as f32) / (PIXEL_H as f32);
-            self.aspect_x_scale = (real_rect_aspect / fb_aspect).clamp(0.55, 1.85);
+            if let Some((raw_w, raw_h)) = query_rect_pixel_size(rect) {
+                // 按终端真实物理像素比例适配画布（上限 1080p），避免高分屏 2x 拉伸发糊
+                let scale = (MAX_FB_W as f32 / raw_w as f32)
+                    .min(MAX_FB_H as f32 / raw_h as f32)
+                    .min(1.0);
+                self.fb_w = ((raw_w as f32 * scale).round() as usize)
+                    .clamp(320, MAX_FB_W)
+                    & !1;
+                self.fb_h = ((raw_h as f32 * scale).round() as usize)
+                    .clamp(180, MAX_FB_H)
+                    & !1;
+                self.aspect_x_scale = 1.0;
+            } else {
+                self.fb_w = DEFAULT_FB_W;
+                self.fb_h = DEFAULT_FB_H;
+                let cell_aspect = query_cell_aspect() as f32;
+                let real_rect_aspect = (rect.width as f32) / ((rect.height as f32) * cell_aspect);
+                let fb_aspect = (self.fb_w as f32) / (self.fb_h as f32);
+                self.aspect_x_scale = (real_rect_aspect / fb_aspect).clamp(0.55, 1.85);
+            }
         }
 
         self.rasterize_pixels();
@@ -765,6 +789,8 @@ impl Musializer {
         let old_id = self.active_kitty_id;
         let row1 = rect.y + 1;
         let col1 = rect.x + 1;
+        let fb_w = self.fb_w;
+        let fb_h = self.fb_h;
 
         #[cfg(target_os = "linux")]
         let (t_mode, payload_b64, path) = {
@@ -807,7 +833,7 @@ impl Musializer {
         // DEC 2026 同步输出包裹新帧上传与旧帧删除，防止双缓冲切换撕裂
         let _ = write!(
             out,
-            "\x1b[?2026h\x1b7\x1b[{row1};{col1}H\x1b_Ga=T,f=24,t={t_mode},s={PIXEL_W},v={PIXEL_H},i={new_id},c={},r={},z=-1,C=1,q=2;{payload_b64}\x1b\\\x1b8",
+            "\x1b[?2026h\x1b7\x1b[{row1};{col1}H\x1b_Ga=T,f=24,t={t_mode},s={fb_w},v={fb_h},i={new_id},c={},r={},z=-1,C=1,q=2;{payload_b64}\x1b\\\x1b8",
             rect.width, rect.height
         );
         if let Some(prev) = old_id {
@@ -852,22 +878,24 @@ impl Musializer {
         let cols = area.width as usize;
         let rows = area.height as usize;
         let px_h = rows * 2;
+        let fb_w = self.fb_w;
+        let fb_h = self.fb_h;
         let src_y_start = if self.was_playing {
-            (PIXEL_H * 33) / 100
+            (fb_h * 33) / 100
         } else {
             0
         };
-        let src_y_span = PIXEL_H - src_y_start;
+        let src_y_span = fb_h - src_y_start;
 
         for row in 0..rows {
-            let sy_top = (src_y_start + (row * 2 * src_y_span) / px_h).min(PIXEL_H - 1);
-            let sy_bot = (src_y_start + ((row * 2 + 1) * src_y_span) / px_h).min(PIXEL_H - 1);
+            let sy_top = (src_y_start + (row * 2 * src_y_span) / px_h).min(fb_h - 1);
+            let sy_bot = (src_y_start + ((row * 2 + 1) * src_y_span) / px_h).min(fb_h - 1);
             let ty = area.y + row as u16;
 
             for col in 0..cols {
-                let sx = (col * PIXEL_W) / cols;
-                let o1 = (sy_top * PIXEL_W + sx) * 3;
-                let o2 = (sy_bot * PIXEL_W + sx) * 3;
+                let sx = (col * fb_w) / cols;
+                let o1 = (sy_top * fb_w + sx) * 3;
+                let o2 = (sy_bot * fb_w + sx) * 3;
                 let cell = &mut buf[(area.x + col as u16, ty)];
                 cell.set_symbol("▀");
                 cell.set_fg(Color::Rgb(
@@ -919,7 +947,7 @@ fn raster_stripe(
             let row_base = (y - sy0) * bytes_per_row;
             for x in b.x0..=b.x1 {
                 let dx = (x as f32 + 0.5 - b.cx).abs();
-                let cov = (1.0 - ((dx - b.half_thick).max(0.0) / 0.95)).clamp(0.0, 1.0);
+                let cov = (1.0 - ((dx - b.half_thick).max(0.0) / 0.65)).clamp(0.0, 1.0);
                 let a = (cov * 255.0) as u32;
                 if a > 0 {
                     blend_pixel_u8(slice, row_base + x * 3, b.cr, b.cg, b.cb, a);
@@ -975,7 +1003,7 @@ fn raster_stripe(
             let row = &mut slice[(y - sy0) * bytes_per_row..(y - sy0 + 1) * bytes_per_row];
             let mut px = (x0 as f32 + 0.5 - c.cx) * c.inv_2rx;
             for x in x0..=x1 {
-                let (a, boost) = sample_circle_lut_u8(circle_lut, px * px + py2);
+                let (a, boost) = sample_orb_lut_u8(circle_lut, px * px + py2);
                 if a > 0 {
                     blend_circle_u8(row, x * 3, a, boost, c.cr, c.cg, c.cb);
                 }
@@ -1025,7 +1053,7 @@ mod tests {
         let max_stem_paused = viz.orbs.iter().map(|o| o.stem_y).fold(0.0f32, f32::max);
         assert!(max_stem_paused < 0.01);
 
-        let canvas_aspect = ((PIXEL_W as f32) / (PIXEL_H as f32)) * viz.aspect_x_scale.max(0.55);
+        let canvas_aspect = ((viz.fb_w as f32) / (viz.fb_h as f32)) * viz.aspect_x_scale.max(0.55);
         let active: Vec<&Orb> = viz.orbs.iter().take(viz.m).filter(|o| o.active_on_pause).collect();
         assert!(!active.is_empty());
         let mut min_pair = f32::MAX;

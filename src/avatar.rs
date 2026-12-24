@@ -286,6 +286,17 @@ pub fn query_cell_aspect() -> f64 {
     2.0
 }
 
+/// 读取指定字符区域对应的终端物理像素尺寸，供 Kitty/Ghostty 按原生比例高分渲染。
+pub fn query_rect_pixel_size(rect: Rect) -> Option<(usize, usize)> {
+    let ws = crossterm::terminal::window_size().ok()?;
+    if ws.width == 0 || ws.height == 0 || ws.columns == 0 || ws.rows == 0 {
+        return None;
+    }
+    let pw = (ws.width as usize * rect.width as usize) / ws.columns as usize;
+    let ph = (ws.height as usize * rect.height as usize) / ws.rows as usize;
+    (pw >= 64 && ph >= 64).then_some((pw, ph))
+}
+
 fn read_png_aspect(bytes: &[u8]) -> Option<f64> {
     if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;

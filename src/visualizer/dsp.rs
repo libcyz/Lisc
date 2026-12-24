@@ -3,7 +3,8 @@ use std::f32::consts::TAU;
 pub const FFT_SIZE: usize = 1 << 13;
 pub const MAX_BINS: usize = 128;
 pub const CIRCLE_LUT_LEN: usize = 1024;
-pub const ORB_HALO_END: f32 = 0.34;
+pub const ORB_HALO_END: f32 = 0.20;
+pub const ORB_MAX_D2: f32 = ORB_HALO_END * ORB_HALO_END;
 
 #[derive(Clone, Copy, Default)]
 pub struct Complex {
@@ -269,26 +270,25 @@ pub fn build_circle_lut_u8(radius: f32, power: f32) -> [(u8, u16); CIRCLE_LUT_LE
     lut
 }
 
-/// 按距离平方 d^2 预计算清晰光球查找表：实心抗锯齿核心 + 中心高光 + 紧致外辉光。
+/// 按距离平方 d^2 ∈ [0, ORB_MAX_D2] 预计算锐利光球查找表：实心微抗锯齿轮廓 + 球心高光 + 极紧致微辉光。
 pub fn build_orb_lut_u8() -> [(u8, u16); CIRCLE_LUT_LEN] {
-    const CORE_R: f32 = 0.112;
-    const EDGE_W: f32 = 0.022;
+    const CORE_R: f32 = 0.118;
+    const EDGE_W: f32 = 0.007;
 
     let mut lut = [(0u8, 256u16); CIRCLE_LUT_LEN];
     for (idx, slot) in lut.iter_mut().enumerate() {
-        let d = ((idx as f32 + 0.5) / (CIRCLE_LUT_LEN as f32) * 0.25).sqrt();
+        let d = ((idx as f32 + 0.5) / (CIRCLE_LUT_LEN as f32) * ORB_MAX_D2).sqrt();
         if d >= ORB_HALO_END {
             continue;
         }
-        // smoothstep 平滑过渡约 2px 球体边缘，避免锯齿同时保留清晰圆形轮廓
+        // 极窄 smoothstep 边缘（约 1px 抗锯齿）+ 轻薄外辉光，彻底消除散焦发糊感
         let u = ((d - CORE_R) / EDGE_W).clamp(0.0, 1.0);
         let body = 1.0 - u * u * (3.0 - 2.0 * u);
         let halo_t = (1.0 - (d - CORE_R).max(0.0) / (ORB_HALO_END - CORE_R)).clamp(0.0, 1.0);
-        let halo = 0.42 * halo_t.powf(3.2);
+        let halo = 0.14 * halo_t.powf(3.0);
         let alpha = body.max(halo).clamp(0.0, 1.0);
-        // 球心向边缘柔和衰减的高光增益，增强球体立体感
         let center = (1.0 - (d / (CORE_R + EDGE_W)).powi(2)).max(0.0);
-        let boost = 1.0 + 0.50 * center + 0.12 * halo;
+        let boost = 1.0 + 0.35 * center + 0.06 * halo;
         *slot = ((alpha * 255.0).round() as u8, (boost * 256.0).round() as u16);
     }
     lut
@@ -300,6 +300,15 @@ pub fn sample_circle_lut_u8(lut: &[(u8, u16); CIRCLE_LUT_LEN], d2: f32) -> (u8, 
         return (0, 256);
     }
     let idx = ((d2 * (CIRCLE_LUT_LEN as f32 * 4.0)) as usize).min(CIRCLE_LUT_LEN - 1);
+    lut[idx]
+}
+
+#[inline]
+pub fn sample_orb_lut_u8(lut: &[(u8, u16); CIRCLE_LUT_LEN], d2: f32) -> (u8, u16) {
+    if d2 >= ORB_MAX_D2 {
+        return (0, 256);
+    }
+    let idx = ((d2 * (CIRCLE_LUT_LEN as f32 / ORB_MAX_D2)) as usize).min(CIRCLE_LUT_LEN - 1);
     lut[idx]
 }
 
