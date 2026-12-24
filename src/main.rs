@@ -1,18 +1,3 @@
-mod avatar;
-mod config;
-mod keymap;
-mod local;
-mod log;
-mod login_web;
-mod lyric;
-mod model;
-mod netease;
-mod player;
-mod stats;
-mod ui;
-mod visualizer;
-mod worker;
-
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,12 +13,13 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
-use crate::config::AppConfig;
-use crate::model::{BackendCmd, PlaybackState, Quality};
-use crate::netease::NeteaseClient;
-use crate::player::{AudioBackend, NativePlayer};
-use crate::ui::{App, BufferKind};
-use crate::visualizer::{PcmRing, SharedPcm};
+use lisc::config::{self, AppConfig};
+use lisc::model::{self, BackendCmd, PlaybackState, Quality};
+use lisc::netease::NeteaseClient;
+use lisc::player::{self, AudioBackend, NativePlayer};
+use lisc::ui::{self, App, BufferKind};
+use lisc::visualizer::{PcmRing, SharedPcm};
+use lisc::worker;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();

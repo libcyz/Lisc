@@ -309,7 +309,7 @@ fn render_prompt_line(f: &mut Frame, prompt: &str, input: &str, area: Rect) {
     f.render_widget(Paragraph::new(line).style(Style::default().bg(PURE_BLACK)), area);
 }
 
-pub(super) fn format_mmss(secs: f64) -> String {
+pub fn format_mmss(secs: f64) -> String {
     let total = secs.max(0.0).round() as u64;
     let m = total / 60;
     let s = total % 60;

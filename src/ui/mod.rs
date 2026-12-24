@@ -19,7 +19,7 @@ use crate::model::{
 use crate::stats::ListenStats;
 use crate::visualizer::{Musializer, SharedPcm};
 
-pub use render::render;
+pub use render::{format_mmss, render};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferKind {
@@ -370,7 +370,7 @@ impl App {
         }
     }
 
-    pub(super) fn switch_buffer(&mut self, buf: BufferKind) {
+    pub fn switch_buffer(&mut self, buf: BufferKind) {
         if self.active_buffer != buf && buf == BufferKind::Album {
             self.prev_buffer = self.active_buffer;
             self.musializer.invalidate_kitty();
@@ -378,6 +378,19 @@ impl App {
         self.active_buffer = buf;
         self.buffer_filter.clear();
         self.reset_selection();
+    }
+
+    pub fn select_and_activate(&mut self, vis_idx: usize) {
+        self.list_state.select(Some(vis_idx));
+        self.activate_selected();
+    }
+
+    pub fn seek_to_ratio(&mut self, ratio: f64) {
+        if self.duration_secs > 0.1 {
+            let secs = (ratio.clamp(0.0, 1.0) * self.duration_secs).max(0.0);
+            self.position_secs = secs;
+            self.send_cmd(BackendCmd::SeekAbsolute(secs));
+        }
     }
 
     pub(super) fn reset_selection(&mut self) {
@@ -388,7 +401,7 @@ impl App {
         }
     }
 
-    pub(super) fn filtered_track_indices<'a>(&self, tracks: &'a [Track]) -> Vec<usize> {
+    pub fn filtered_track_indices<'a>(&self, tracks: &'a [Track]) -> Vec<usize> {
         if self.buffer_filter.is_empty() {
             return (0..tracks.len()).collect();
         }
@@ -405,11 +418,11 @@ impl App {
             .collect()
     }
 
-    pub(super) fn has_local_playlist_entry(&self) -> bool {
+    pub fn has_local_playlist_entry(&self) -> bool {
         !self.local_tracks.is_empty()
     }
 
-    pub(super) fn filtered_playlist_indices(&self) -> Vec<usize> {
+    pub fn filtered_playlist_indices(&self) -> Vec<usize> {
         if self.buffer_filter.is_empty() {
             return (0..self.playlists.len()).collect();
         }
@@ -422,7 +435,7 @@ impl App {
             .collect()
     }
 
-    pub(super) fn current_tracks_ref(&self) -> Option<&[Track]> {
+    pub fn current_tracks_ref(&self) -> Option<&[Track]> {
         match self.active_buffer {
             BufferKind::Recent => Some(&self.recent_tracks),
             BufferKind::Queue => Some(&self.queue),

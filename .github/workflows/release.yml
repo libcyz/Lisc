@@ -38,10 +38,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          cargo test --locked --features gui
 
-      - name: Build release binary
-        run: cargo build --release --locked
+      - name: Build release binaries (TUI + GUI)
+        run: |
+          cargo build --release --locked --bin lisc
+          cargo build --release --locked --features gui --bin lisc-gui
 
       - name: Package (Unix tar.gz)
         if: matrix.archive_ext == 'tar.gz'
@@ -49,8 +53,10 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/release/${{ matrix.bin_name }}" "dist/${{ matrix.bin_name }}"
+          cp "target/release/lisc-gui" "dist/lisc-gui"
           cp README.md dist/README.md
           tar -czf "dist/lisc-${{ matrix.target_name }}.tar.gz" -C dist "${{ matrix.bin_name }}" README.md
+          tar -czf "dist/lisc-gui-${{ matrix.target_name }}.tar.gz" -C dist lisc-gui README.md
 
       - name: Package (Windows zip)
         if: matrix.archive_ext == 'zip'
@@ -58,14 +64,18 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/release/${{ matrix.bin_name }}" "dist/${{ matrix.bin_name }}"
+          Copy-Item "target/release/lisc-gui.exe" "dist/lisc-gui.exe"
           Copy-Item "README.md" "dist/README.md"
           Compress-Archive -Path "dist/${{ matrix.bin_name }}", "dist/README.md" -DestinationPath "dist/lisc-${{ matrix.target_name }}.zip" -Force
+          Compress-Archive -Path "dist/lisc-gui.exe", "dist/README.md" -DestinationPath "dist/lisc-gui-${{ matrix.target_name }}.zip" -Force
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: lisc-${{ matrix.target_name }}
-          path: dist/lisc-${{ matrix.target_name }}.${{ matrix.archive_ext }}
+          path: |
+            dist/lisc-${{ matrix.target_name }}.${{ matrix.archive_ext }}
+            dist/lisc-gui-${{ matrix.target_name }}.${{ matrix.archive_ext }}
 
   publish:
     name: Publish GitHub Release

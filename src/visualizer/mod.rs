@@ -14,6 +14,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use crate::avatar::query_cell_aspect;
+pub use dsp::MAX_BINS;
 pub use pcm_ring::PcmRing;
 
 /// 播放后端与可视化引擎共享的实时单声道 PCM 环形缓冲句柄。
@@ -21,7 +22,7 @@ pub type SharedPcm = Arc<Mutex<PcmRing>>;
 use dsp::{
     amp, blend_circle_u8, blend_pixel_u8, build_circle_lut_u8, build_orb_lut_u8,
     compute_log_bin_count, default_sowon2_palette, fft, halton, hue_stretch, sample_circle_lut_u8,
-    Complex, CIRCLE_LUT_LEN, FFT_SIZE, MAX_BINS, ORB_HALO_END,
+    Complex, CIRCLE_LUT_LEN, FFT_SIZE, ORB_HALO_END,
 };
 
 const PIXEL_W: usize = 1280;
@@ -44,6 +45,22 @@ const MAX_DRIFT_X: f32 = 0.055;
 const RESUME_LEAD_SECS: f32 = 0.030;
 const RESUME_RAMP_SECS: f32 = 0.115;
 const RESUME_STAGGER_SECS: f32 = 0.035;
+
+/// 传给 GPU WGSL 着色器的单颗频谱球实例数据（与 WGSL `struct OrbData` 16 字节对齐）。
+#[cfg(feature = "gui")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpuOrb {
+    pub home_x: f32,
+    pub ball_x: f32,
+    pub ball_y: f32,
+    pub smear_x: f32,
+    pub smear_y: f32,
+    pub stem_y: f32,
+    pub radius_t: f32,
+    pub show_circle: f32,
+    pub color: [f32; 4],
+}
 
 #[derive(Clone, Copy)]
 struct Orb {
@@ -529,6 +546,38 @@ impl Musializer {
                 || (o.ball_x - o.smear_x).abs() > eps
                 || (o.ball_y - o.smear_y).abs() > eps
         })
+    }
+
+    #[cfg(feature = "gui")]
+    pub fn bin_count(&self) -> usize {
+        self.m.max(1)
+    }
+
+    /// 导出当前所有频谱球状态给 GPU Shader，零像素缓冲分配、零 CPU 光栅化。
+    #[cfg(feature = "gui")]
+    pub fn gpu_orb_snapshot(&self, out: &mut Vec<GpuOrb>) {
+        let m = self.m.min(self.orbs.len()).min(MAX_BINS);
+        out.clear();
+        out.reserve(m);
+        for (i, orb) in self.orbs.iter().enumerate().take(m) {
+            let (r, g, b) = self.color_for_bin(i);
+            let show_circle = if self.was_playing || orb.active_on_pause {
+                1.0
+            } else {
+                0.0
+            };
+            out.push(GpuOrb {
+                home_x: orb.home_x,
+                ball_x: orb.ball_x,
+                ball_y: orb.ball_y,
+                smear_x: orb.smear_x,
+                smear_y: orb.smear_y,
+                stem_y: orb.stem_y,
+                radius_t: orb.radius_t,
+                show_circle,
+                color: [r, g, b, 1.0],
+            });
+        }
     }
 
     /// 预计算三层几何体并用 8 条带多线程并行光栅化到 720p RGB8 缓冲。

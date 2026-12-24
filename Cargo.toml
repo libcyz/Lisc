@@ -2,7 +2,24 @@
 name = "lisc"
 version = "0.1.0"
 edition = "2021"
-description = "Low-memory Emacs-style terminal NetEase Cloud Music & local audio player"
+description = "Low-memory Emacs-style terminal & native GPU NetEase Cloud Music + local audio player"
+
+[lib]
+name = "lisc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lisc"
+path = "src/main.rs"
+
+[[bin]]
+name = "lisc-gui"
+path = "src/bin/lisc-gui.rs"
+required-features = ["gui"]
+
+[features]
+default = []
+gui = ["dep:iced"]
 
 [dependencies]
 anyhow = "1.0"
@@ -12,6 +29,7 @@ cbc = { version = "0.1", features = ["alloc"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 crossterm = "0.28"
 hex = "0.4"
+iced = { version = "0.14", optional = true, features = ["wgpu", "tokio", "image", "advanced"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 lofty = "0.22"
 num-bigint = "0.4"

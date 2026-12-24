@@ -329,8 +329,12 @@ fn read_local_asset(name: &str) -> Option<Vec<u8>> {
     (!bytes.is_empty()).then_some(bytes)
 }
 
-fn load_avatar_png() -> Vec<u8> {
+pub fn load_avatar_png_bytes() -> Vec<u8> {
     read_local_asset("lain.png").unwrap_or_else(|| EMBEDDED_LAIN_PNG.to_vec())
+}
+
+fn load_avatar_png() -> Vec<u8> {
+    load_avatar_png_bytes()
 }
 
 fn transmit_and_display_kitty_b64<W: Write>(
