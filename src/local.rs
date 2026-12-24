@@ -8,15 +8,19 @@ use lofty::probe::Probe;
 
 use crate::model::{Track, TrackSource};
 
-const AUDIO_EXTS: &[&str] = &[
-    "mp3", "flac", "m4a", "ogg", "opus", "wav", "aac", "wma", "ape", "alac", "aiff", "wv",
-];
+const AUDIO_EXTS: &[&str] = &["mp3", "flac", "wav"];
 
 fn is_audio_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|ext| AUDIO_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+fn ext_upper(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| ext.to_ascii_uppercase())
 }
 
 /// 仅读取本地音频标签与码率信息，不解码 PCM 数据。
@@ -27,62 +31,46 @@ fn read_track_metadata(path: PathBuf) -> Track {
         .unwrap_or("Unknown")
         .to_string();
 
-    if let Ok(probe) = Probe::open(&path) {
-        if let Ok(tagged) = probe.read() {
-            let props = tagged.properties();
-            let duration_ms = props.duration().as_millis() as u64;
-            let audio_spec = match tagged.file_type() {
-                FileType::Flac => Some("FLAC".to_string()),
-                FileType::Wav => Some("WAV".to_string()),
-                FileType::Opus => Some("OPUS".to_string()),
-                FileType::Aiff => Some("AIFF".to_string()),
-                _ => props
-                    .audio_bitrate()
-                    .filter(|&br| br > 0)
-                    .map(|br| format!("{br}k"))
-                    .or_else(|| {
-                        path.extension()
-                            .and_then(|e| e.to_str())
-                            .map(|ext| ext.to_ascii_uppercase())
-                    }),
-            };
+    if let Ok(tagged) = Probe::open(&path).and_then(|p| p.read()) {
+        let props = tagged.properties();
+        let duration_ms = props.duration().as_millis() as u64;
+        let audio_spec = match tagged.file_type() {
+            FileType::Flac => Some("FLAC".to_string()),
+            FileType::Wav => Some("WAV".to_string()),
+            _ => props
+                .audio_bitrate()
+                .filter(|&br| br > 0)
+                .map(|br| format!("{br}k"))
+                .or_else(|| ext_upper(&path)),
+        };
 
-            let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
-            let name = tag
-                .and_then(|t| t.title().map(|s| s.into_owned()))
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| fallback_name.clone());
-            let artist = tag
-                .and_then(|t| t.artist().map(|s| s.into_owned()))
-                .unwrap_or_default();
-            let album = tag
-                .and_then(|t| t.album().map(|s| s.into_owned()))
-                .unwrap_or_default();
+        let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+        let name = tag
+            .and_then(|t| t.title().map(|s| s.into_owned()))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_name);
+        let artist = tag.and_then(|t| t.artist().map(|s| s.into_owned())).unwrap_or_default();
+        let album = tag.and_then(|t| t.album().map(|s| s.into_owned())).unwrap_or_default();
 
-            return Track {
-                source: TrackSource::Local(path),
-                name,
-                artist,
-                album,
-                duration_ms,
-                audio_spec,
-                cover_url: None,
-            };
-        }
+        return Track {
+            source: TrackSource::Local(path),
+            name,
+            artist,
+            album,
+            duration_ms,
+            audio_spec,
+            cover_url: None,
+        };
     }
 
-    let ext_spec = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|ext| ext.to_ascii_uppercase());
-
+    let audio_spec = ext_upper(&path);
     Track {
         source: TrackSource::Local(path),
         name: fallback_name,
         artist: String::new(),
         album: String::new(),
         duration_ms: 0,
-        audio_spec: ext_spec,
+        audio_spec,
         cover_url: None,
     }
 }

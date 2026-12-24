@@ -57,9 +57,7 @@ try {
     }
 
     Write-Host "[lisc] Installed to $(Join-Path $InstallDir $BinName)"
-    if (-not (Get-Command mpv -ErrorAction SilentlyContinue)) {
-        Write-Host "[lisc] Warning: 'mpv' is required for playback (e.g. winget install mpv.net or scoop install mpv)."
-    }
+    Write-Host "[lisc] Built-in native C audio engine enabled (no external mpv required)."
     Write-Host "[lisc] Run 'lisc' to start listening."
 } finally {
     Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -10,8 +10,6 @@ use crate::model::{PlayMode, Quality};
 pub struct AppConfig {
     pub cookie_path: Option<PathBuf>,
     pub local_music_dirs: Vec<PathBuf>,
-    pub mpv_bin: String,
-    pub mpv_cache_mb: u32,
     pub volume: i64,
     pub quality: String,
     pub play_mode: String,
@@ -67,8 +65,6 @@ impl Default for AppConfig {
         Self {
             cookie_path: None,
             local_music_dirs: dirs,
-            mpv_bin: "mpv".to_string(),
-            mpv_cache_mb: 32,
             volume: 65,
             quality: "higher".to_string(),
             play_mode: "list-loop".to_string(),

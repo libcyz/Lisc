@@ -19,6 +19,25 @@ fn emit(tx: &UnboundedSender<BackendEvent>, ev: BackendEvent) {
     }
 }
 
+fn spawn_backend_op<P, F, Fut>(
+    player: &Arc<P>,
+    tx: &UnboundedSender<BackendEvent>,
+    err_prefix: &'static str,
+    op: F,
+) where
+    P: AudioBackend,
+    F: FnOnce(Arc<P>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let backend = Arc::clone(player);
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        if let Err(e) = op(backend).await {
+            emit(&tx, BackendEvent::Error(format!("{err_prefix}: {e}")));
+        }
+    });
+}
+
 /// 后台异步协调器，负责网络请求、本地扫描、封面歌词加载与音频后端控制。
 /// 通过递增的 play_generation 防止快速切歌时旧请求乱序覆盖新曲目。
 pub async fn run_worker<P: AudioBackend>(
@@ -269,56 +288,23 @@ pub async fn run_worker<P: AudioBackend>(
                 });
             }
 
-            BackendCmd::TogglePause => {
-                let backend = Arc::clone(&player);
-                let tx = event_tx.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = backend.toggle_pause().await {
-                        emit(&tx, BackendEvent::Error(format!("暂停/继续失败: {e}")));
-                    }
-                });
-            }
+            BackendCmd::TogglePause => spawn_backend_op(&player, &event_tx, "暂停/继续失败", |p| async move { p.toggle_pause().await }),
 
             BackendCmd::Stop => {
-                // 停止播放时递增代数，取消仍在解析地址中的旧切歌任务
                 play_generation.fetch_add(1, Ordering::SeqCst);
-                let backend = Arc::clone(&player);
-                let tx = event_tx.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = backend.stop().await {
-                        emit(&tx, BackendEvent::Error(format!("停止失败: {e}")));
-                    }
-                });
+                spawn_backend_op(&player, &event_tx, "停止失败", |p| async move { p.stop().await });
             }
 
             BackendCmd::SeekRelative(delta) => {
-                let backend = Arc::clone(&player);
-                let tx = event_tx.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = backend.seek_relative(delta).await {
-                        emit(&tx, BackendEvent::Error(format!("跳转失败: {e}")));
-                    }
-                });
+                spawn_backend_op(&player, &event_tx, "跳转失败", move |p| async move { p.seek_relative(delta).await });
             }
 
             BackendCmd::SeekAbsolute(secs) => {
-                let backend = Arc::clone(&player);
-                let tx = event_tx.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = backend.seek_absolute(secs).await {
-                        emit(&tx, BackendEvent::Error(format!("跳转失败: {e}")));
-                    }
-                });
+                spawn_backend_op(&player, &event_tx, "跳转失败", move |p| async move { p.seek_absolute(secs).await });
             }
 
             BackendCmd::SetVolume(vol) => {
-                let backend = Arc::clone(&player);
-                let tx = event_tx.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = backend.set_volume(vol).await {
-                        emit(&tx, BackendEvent::Error(format!("音量设置失败: {e}")));
-                    }
-                });
+                spawn_backend_op(&player, &event_tx, "音量设置失败", move |p| async move { p.set_volume(vol).await });
             }
 
             BackendCmd::Shutdown => {

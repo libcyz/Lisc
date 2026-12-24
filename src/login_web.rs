@@ -45,31 +45,32 @@ fn render_qr_svg(content: &str) -> Result<String> {
 }
 
 pub fn open_in_browser(url: &str) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    let mut cmd = {
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    } else {
         let mut c = std::process::Command::new("xdg-open");
         c.arg(url);
         c
     };
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(url);
-        c
-    };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
-        c
-    };
-
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .context("无法自动唤起系统浏览器")?;
     Ok(())
+}
+
+fn set_web_state(state: &Mutex<WebLoginState>, phase: &str, message: impl Into<String>, done: bool) {
+    let mut g = state.lock().unwrap();
+    g.phase = phase.to_string();
+    g.message = message.into();
+    g.done = done;
 }
 
 /// 启动临时本地 HTTP 服务并唤起浏览器展示网易云扫码页，扫码成功后自动落盘 Cookie 并关闭服务。
@@ -130,60 +131,36 @@ pub async fn start_web_qr_login(
                     }
                     match poll_client.qr_check_status(&unikey).await {
                         Ok(QrPollStatus::WaitingScan) => {
-                            let mut g = poll_state.lock().unwrap();
-                            g.phase = "waiting".to_string();
-                            g.message = "等待使用网易云音乐 App 扫码...".to_string();
+                            set_web_state(&poll_state, "waiting", "等待使用网易云音乐 App 扫码...", false);
                         }
                         Ok(QrPollStatus::WaitingConfirm) => {
-                            {
-                                let mut g = poll_state.lock().unwrap();
-                                g.phase = "scanned".to_string();
-                                g.message = "已扫码，请在手机端点击确认登录".to_string();
-                            }
-                            let _ = poll_tx.send(BackendEvent::WebLoginStatus(
-                                "已扫码，请在手机端确认登录...".to_string(),
-                            ));
+                            set_web_state(&poll_state, "scanned", "已扫码，请在手机端点击确认登录", false);
+                            let _ = poll_tx.send(BackendEvent::WebLoginStatus("已扫码，请在手机端确认登录...".to_string()));
                         }
                         Ok(QrPollStatus::Expired) => {
-                            {
-                                let mut g = poll_state.lock().unwrap();
-                                g.phase = "expired".to_string();
-                                g.message = "二维码已过期，请点击下方按钮刷新".to_string();
-                            }
-                            let _ = poll_tx.send(BackendEvent::WebLoginStatus(
-                                "二维码已过期，可在网页点击刷新".to_string(),
-                            ));
+                            set_web_state(&poll_state, "expired", "二维码已过期，请点击下方按钮刷新", false);
+                            let _ = poll_tx.send(BackendEvent::WebLoginStatus("二维码已过期，可在网页点击刷新".to_string()));
                         }
                         Ok(QrPollStatus::Success) => {
                             let user = poll_client.account_info().await.ok().flatten();
-                            {
-                                let mut g = poll_state.lock().unwrap();
-                                g.phase = "success".to_string();
-                                g.message = match &user {
-                                    Some(u) => format!("登录成功（{}），已同步至终端，可关闭本页面！", u.nickname),
-                                    None => "登录成功，Cookie 已保存，可关闭本页面！".to_string(),
-                                };
-                                g.done = true;
-                            }
+                            let msg = match &user {
+                                Some(u) => format!("登录成功（{}），已同步至终端，可关闭本页面！", u.nickname),
+                                None => "登录成功，Cookie 已保存，可关闭本页面！".to_string(),
+                            };
+                            set_web_state(&poll_state, "success", msg, true);
                             let _ = poll_tx.send(BackendEvent::WebLoginFinished { user });
-                            // Give browser 4s to observe final "success" status before closing server
+                            // 留 4 秒让浏览器轮询到 success 状态后再关停本地服务
                             tokio::time::sleep(Duration::from_secs(4)).await;
                             let _ = poll_cancel_trigger.send(true);
                             break;
                         }
                         Ok(QrPollStatus::Unknown(code, msg)) => {
                             let text = format!("登录状态异常 (code={code}): {msg}");
-                            {
-                                let mut g = poll_state.lock().unwrap();
-                                g.phase = "error".to_string();
-                                g.message = text.clone();
-                            }
+                            set_web_state(&poll_state, "error", text.clone(), false);
                             let _ = poll_tx.send(BackendEvent::WebLoginStatus(text));
                         }
                         Err(e) => {
-                            let _ = poll_tx.send(BackendEvent::WebLoginStatus(format!(
-                                "轮询扫码状态失败: {e}"
-                            )));
+                            let _ = poll_tx.send(BackendEvent::WebLoginStatus(format!("轮询扫码状态失败: {e}")));
                         }
                     }
                 }

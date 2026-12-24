@@ -31,8 +31,9 @@ use tokio::sync::mpsc;
 use crate::config::AppConfig;
 use crate::model::{BackendCmd, PlaybackState, Quality};
 use crate::netease::NeteaseClient;
-use crate::player::{AudioBackend, MpvPlayer};
+use crate::player::{AudioBackend, NativePlayer};
 use crate::ui::{App, BufferKind};
+use crate::visualizer::{PcmRing, SharedPcm};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -60,17 +61,16 @@ fn main() -> Result<()> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
 
-    // 默认注入 MpvPlayer 作为音频后端，后续可直接替换为自研 AudioBackend 实现
-    let player = Arc::new(MpvPlayer::new(
-        config.mpv_bin.clone(),
-        config.mpv_cache_mb,
+    let shared_pcm: SharedPcm = Arc::new(std::sync::Mutex::new(PcmRing::new()));
+    let player = Arc::new(NativePlayer::new(
         config.volume,
         event_tx.clone(),
-    ));
+        Some(Arc::clone(&shared_pcm)),
+    )?);
     let worker_handle = rt.spawn(worker::run_worker(config.clone(), player, cmd_rx, event_tx));
 
     let _ = cmd_tx.send(BackendCmd::InitSession);
-    let ui_result = run_tui(&config, cmd_tx.clone(), &mut event_rx);
+    let ui_result = run_tui(&config, cmd_tx.clone(), &mut event_rx, shared_pcm);
 
     let _ = cmd_tx.send(BackendCmd::Shutdown);
     let _ = rt.block_on(async {
@@ -85,6 +85,7 @@ fn run_tui(
     config: &AppConfig,
     cmd_tx: mpsc::UnboundedSender<BackendCmd>,
     event_rx: &mut mpsc::UnboundedReceiver<model::BackendEvent>,
+    shared_pcm: SharedPcm,
 ) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -92,10 +93,11 @@ fn run_tui(
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new(config, cmd_tx);
+    let mut app = App::new_with_pcm(config, cmd_tx, shared_pcm);
     let mut needs_redraw = true;
+    const VIZ_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
     let mut last_viz_tick = Instant::now();
-    const VIZ_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+    let mut next_viz_tick = last_viz_tick + VIZ_FRAME_INTERVAL;
 
     let loop_res = (|| -> Result<()> {
         while !app.should_quit {
@@ -108,17 +110,26 @@ fn run_tui(
                 needs_redraw = true;
             }
 
-            // 仅在播放模式页面推进 60 FPS 可视化刷新
-            if app.active_buffer == BufferKind::Album {
-                let elapsed = last_viz_tick.elapsed();
-                if elapsed >= VIZ_FRAME_INTERVAL {
-                    let is_playing = app.playback_state == PlaybackState::Playing;
-                    if is_playing || app.musializer.has_motion() {
-                        app.musializer.update(elapsed.as_secs_f32(), is_playing);
-                        needs_redraw = true;
+            // 仅在播放模式页面按精确 60 Hz 固定相位推进可视化，避免 16ms(62.5Hz) 与 60Hz 屏幕拍频掉帧
+            let viz_active = app.active_buffer == BufferKind::Album
+                && (app.playback_state == PlaybackState::Playing || app.musializer.has_motion());
+            if viz_active {
+                let now = Instant::now();
+                if now + Duration::from_micros(400) >= next_viz_tick {
+                    let dt = now.saturating_duration_since(last_viz_tick).as_secs_f32();
+                    app.musializer
+                        .update(dt, app.playback_state == PlaybackState::Playing);
+                    needs_redraw = true;
+                    last_viz_tick = now;
+                    next_viz_tick += VIZ_FRAME_INTERVAL;
+                    if next_viz_tick + VIZ_FRAME_INTERVAL < now {
+                        next_viz_tick = now + VIZ_FRAME_INTERVAL;
                     }
-                    last_viz_tick = Instant::now();
                 }
+            } else {
+                let now = Instant::now();
+                last_viz_tick = now;
+                next_viz_tick = now + VIZ_FRAME_INTERVAL;
             }
 
             if needs_redraw {
@@ -130,10 +141,8 @@ fn run_tui(
                 needs_redraw = false;
             }
 
-            let poll_timeout = if app.active_buffer == BufferKind::Album
-                && (app.playback_state == PlaybackState::Playing || app.musializer.has_motion())
-            {
-                VIZ_FRAME_INTERVAL.saturating_sub(last_viz_tick.elapsed())
+            let poll_timeout = if viz_active {
+                next_viz_tick.saturating_duration_since(Instant::now())
             } else if app.playback_state == PlaybackState::Playing {
                 Duration::from_millis(120)
             } else {
@@ -164,12 +173,17 @@ fn run_tui(
                     }
                     _ => {}
                 }
+            } else if viz_active {
+                // crossterm::event::poll 会向下截断不足 1ms 的等待，补齐尾数避免忙等与帧抖动
+                let rem = next_viz_tick.saturating_duration_since(Instant::now());
+                if rem > Duration::from_micros(400) && rem <= Duration::from_millis(1) {
+                    std::thread::sleep(rem);
+                }
             }
         }
         Ok(())
     })();
 
-    app.musializer.stop_capture();
     app.save_stats();
     app.musializer.cleanup_kitty(terminal.backend_mut());
     app.avatar.cleanup_kitty(terminal.backend_mut());
@@ -191,7 +205,7 @@ fn print_cli_help() {
     );
 }
 
-/// 非交互式自检，用于验证网易云登录态、接口连通性与 mpv IPC。
+/// 非交互式自检，用于验证网易云登录态、接口连通性与原生 C 音频后端。
 async fn run_probe() -> Result<()> {
     let cfg = AppConfig::load();
     let cookie_path = cfg.resolved_cookie_path();
@@ -247,14 +261,27 @@ async fn run_probe() -> Result<()> {
         Err(e) => println!("  FAIL: qr_get_key error: {e}"),
     }
 
-    println!("[4/5] Testing mpv IPC backend...");
+    println!("[4/5] Testing native C audio engine (miniaudio)...");
+    let wav = player::native::synthesize_test_wav(44100, 0.1, 440.0);
+    let info = player::native::probe_memory_audio(wav, "wav")?;
+    println!(
+        "  OK: C decoder verified ({} Hz, {} ch, {} frames)",
+        info.sample_rate, info.channels, info.frames
+    );
     let (tx, _rx) = mpsc::unbounded_channel();
-    let mpv = MpvPlayer::new(cfg.mpv_bin, cfg.mpv_cache_mb, cfg.volume, tx);
-    mpv.ensure_started().await?;
-    mpv.set_volume(50).await?;
-    println!("  OK: mpv IPC ready");
-    mpv.shutdown().await;
-    println!("  OK: mpv shut down cleanly");
+    let native = NativePlayer::new(cfg.volume, tx, None)?;
+    match native.prepare() {
+        Ok(backend) => {
+            println!("  OK: audio device opened via {backend}");
+            native.set_volume(50).await?;
+            native.shutdown().await;
+            println!("  OK: native C engine shut down cleanly");
+        }
+        Err(e) => {
+            println!("  WARN: audio device open failed (headless environment?): {e}");
+            native.shutdown().await;
+        }
+    }
 
     println!("[5/5] Probe complete!");
     Ok(())

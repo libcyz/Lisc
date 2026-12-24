@@ -268,18 +268,17 @@ fn render_album_cover_pane(f: &mut Frame, app: &mut App, area: Rect, text_bg: Co
             format_mmss(app.position_secs),
             format_mmss(app.duration_secs)
         );
-        let ratio = if app.duration_secs > 0.1 {
-            app.position_secs / app.duration_secs
-        } else {
-            0.0
-        };
         let state_color = if app.playback_state == PlaybackState::Playing {
             PHOSPHOR_GREEN
         } else {
             CARD_PURPLE
         };
-        let [filled, empty] =
-            progress_spans(ratio, cover_bounds.width.max(4) as usize, state_color, text_bg);
+        let [filled, empty] = progress_spans(
+            app.progress_ratio(),
+            cover_bounds.width.max(4) as usize,
+            state_color,
+            text_bg,
+        );
         let bar_rect = Rect::new(cover_bounds.x, bar_y, cover_bounds.width, 1);
         f.render_widget(Paragraph::new(Line::from(vec![filled, empty])), bar_rect);
 

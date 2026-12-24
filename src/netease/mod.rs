@@ -166,30 +166,17 @@ impl NeteaseClient {
 
     pub async fn account_info(&self) -> Result<Option<UserProfile>> {
         let val = self
-            .post_weapi(
-                "https://music.163.com/weapi/nuser/account/get",
-                json!({}),
-                true,
-                &[("os", "pc")],
-            )
+            .post_weapi("https://music.163.com/weapi/nuser/account/get", json!({}), true, &[("os", "pc")])
             .await?;
-
-        let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        if code != 200 {
-            return Err(anyhow!("account/get returned code {code}"));
-        }
+        check_code(&val, "account/get")?;
         let Some(profile) = val.get("profile").filter(|v| !v.is_null()) else {
             return Ok(None);
         };
         let uid = profile.get("userId").and_then(Value::as_i64).unwrap_or(0);
-        let nickname = profile
-            .get("nickname")
-            .and_then(Value::as_str)
-            .unwrap_or("Unknown")
-            .to_string();
         if uid == 0 {
             return Ok(None);
         }
+        let nickname = profile.get("nickname").and_then(Value::as_str).unwrap_or("Unknown").to_string();
         Ok(Some(UserProfile { uid, nickname }))
     }
 
@@ -197,39 +184,27 @@ impl NeteaseClient {
         let val = self
             .post_weapi(
                 "https://music.163.com/weapi/user/playlist",
-                json!({
-                    "uid": uid.to_string(),
-                    "limit": "100",
-                    "offset": "0",
-                }),
+                json!({ "uid": uid.to_string(), "limit": "100", "offset": "0" }),
                 true,
                 &[("os", "pc")],
             )
             .await?;
+        check_code(&val, "user/playlist")?;
 
-        let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        if code != 200 {
-            return Err(anyhow!("user/playlist returned code {code}"));
-        }
-        let mut out = Vec::new();
-        if let Some(arr) = val.get("playlist").and_then(Value::as_array) {
-            for item in arr {
-                let id = item.get("id").and_then(Value::as_i64).unwrap_or(0);
-                let name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Untitled")
-                    .to_string();
-                let track_count = item.get("trackCount").and_then(Value::as_u64).unwrap_or(0);
-                if id != 0 {
-                    out.push(Playlist {
-                        id,
-                        name,
-                        track_count,
-                    });
-                }
-            }
-        }
+        let out = val
+            .get("playlist")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let id = item.get("id").and_then(Value::as_i64).filter(|&id| id != 0)?;
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("Untitled").to_string();
+                        let track_count = item.get("trackCount").and_then(Value::as_u64).unwrap_or(0);
+                        Some(Playlist { id, name, track_count })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(out)
     }
 
@@ -237,51 +212,29 @@ impl NeteaseClient {
         let val = self
             .post_weapi(
                 "https://music.163.com/weapi/v6/playlist/detail",
-                json!({
-                    "id": playlist_id.to_string(),
-                    "n": "100000",
-                    "s": "8",
-                }),
+                json!({ "id": playlist_id.to_string(), "n": "100000", "s": "8" }),
                 true,
                 &[("os", "pc")],
             )
             .await?;
+        check_code(&val, "playlist/detail")?;
 
-        let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        if code != 200 {
-            return Err(anyhow!("playlist/detail returned code {code}"));
-        }
-
-        // 歌单接口只返回前段曲目，其余通过 song/detail 按批补齐
-        let mut tracks = Vec::new();
-        if let Some(arr) = val.pointer("/playlist/tracks").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(t) = parse_short_song(item) {
-                    tracks.push(t);
-                }
-            }
-        }
+        // 歌单接口只返回前段曲目，其余通过 song/detail 按批补齐（最多 200 首控制内存）
+        let mut tracks = parse_song_list(val.pointer("/playlist/tracks").and_then(Value::as_array));
         let track_ids: Vec<i64> = val
             .pointer("/playlist/trackIds")
             .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.get("id").and_then(Value::as_i64))
-                    .collect()
-            })
+            .map(|arr| arr.iter().filter_map(|v| v.get("id").and_then(Value::as_i64)).collect())
             .unwrap_or_default();
 
         if track_ids.len() > tracks.len() {
-            // Fetch up to 200 tracks in chunks to keep memory lean
             let limit = track_ids.len().min(200);
-            let missing = &track_ids[tracks.len()..limit];
-            for chunk in missing.chunks(100) {
+            for chunk in track_ids[tracks.len()..limit].chunks(100) {
                 if let Ok(mut extra) = self.song_details(chunk).await {
                     tracks.append(&mut extra);
                 }
             }
         }
-
         Ok(tracks)
     }
 
@@ -290,146 +243,73 @@ impl NeteaseClient {
             return Ok(Vec::new());
         }
         let c_arr: Vec<Value> = ids.iter().map(|id| json!({"id": id.to_string()})).collect();
-        let ids_str = format!(
-            "[{}]",
-            ids.iter()
-                .map(i64::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+        let ids_str = format!("[{}]", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
         let val = self
             .post_weapi(
                 "https://music.163.com/weapi/v3/song/detail",
-                json!({
-                    "c": serde_json::to_string(&c_arr)?,
-                    "ids": ids_str,
-                }),
+                json!({ "c": serde_json::to_string(&c_arr)?, "ids": ids_str }),
                 true,
                 &[("os", "pc")],
             )
             .await?;
-
-        let mut out = Vec::new();
-        if let Some(arr) = val.get("songs").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(t) = parse_short_song(item) {
-                    out.push(t);
-                }
-            }
-        }
-        Ok(out)
+        Ok(parse_song_list(val.get("songs").and_then(Value::as_array)))
     }
 
     pub async fn recent_songs(&self, limit: usize) -> Result<Vec<Track>> {
         let val = self
             .post_weapi(
                 "https://music.163.com/weapi/play-record/song/list",
-                json!({
-                    "limit": limit.to_string(),
-                }),
+                json!({ "limit": limit.to_string() }),
                 true,
                 &[("os", "pc")],
             )
             .await?;
+        check_code(&val, "play-record/song/list")?;
 
-        let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        if code != 200 {
-            return Err(anyhow!("play-record/song/list returned code {code}"));
-        }
-
-        let mut out = Vec::new();
-        if let Some(arr) = val.pointer("/data/list").and_then(Value::as_array) {
-            for entry in arr {
-                let rtype = entry
-                    .get("resourceType")
-                    .and_then(Value::as_str)
-                    .unwrap_or("SONG");
-                if rtype != "SONG" {
-                    continue;
-                }
-                if let Some(song_obj) = entry.get("data") {
-                    if let Some(t) = parse_short_song(song_obj) {
-                        out.push(t);
-                    }
-                }
-            }
-        }
+        let out = val
+            .pointer("/data/list")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|e| e.get("resourceType").and_then(Value::as_str).unwrap_or("SONG") == "SONG")
+                    .filter_map(|e| e.get("data").and_then(parse_short_song))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(out)
     }
 
     pub async fn daily_recommend(&self) -> Result<Vec<Track>> {
         let val = self
-            .post_weapi(
-                "https://music.163.com/weapi/v3/discovery/recommend/songs",
-                json!({}),
-                true,
-                &[("os", "ios")],
-            )
+            .post_weapi("https://music.163.com/weapi/v3/discovery/recommend/songs", json!({}), true, &[("os", "ios")])
             .await?;
-
-        let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        if code != 200 {
-            return Err(anyhow!("recommend/songs returned code {code} (need login?)"));
-        }
-        let mut out = Vec::new();
-        if let Some(arr) = val.pointer("/data/dailySongs").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(t) = parse_short_song(item) {
-                    out.push(t);
-                }
-            }
-        }
-        Ok(out)
+        check_code(&val, "recommend/songs (need login?)")?;
+        Ok(parse_song_list(val.pointer("/data/dailySongs").and_then(Value::as_array)))
     }
 
     pub async fn search_songs(&self, keyword: &str, limit: usize) -> Result<Vec<Track>> {
         let val = self
             .post_weapi(
                 "https://music.163.com/weapi/cloudsearch/pc",
-                json!({
-                    "s": keyword,
-                    "type": "1",
-                    "limit": limit.to_string(),
-                    "offset": "0",
-                }),
+                json!({ "s": keyword, "type": "1", "limit": limit.to_string(), "offset": "0" }),
                 true,
                 &[("os", "pc")],
             )
             .await?;
-
-        let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        if code != 200 {
-            return Err(anyhow!("cloudsearch returned code {code}"));
-        }
-        let mut out = Vec::new();
-        if let Some(arr) = val.pointer("/result/songs").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(t) = parse_short_song(item) {
-                    out.push(t);
-                }
-            }
-        }
-        Ok(out)
+        check_code(&val, "cloudsearch")?;
+        Ok(parse_song_list(val.pointer("/result/songs").and_then(Value::as_array)))
     }
 
     pub async fn song_url(&self, song_id: i64, quality: Quality) -> Result<ResolvedAudio> {
         let val = self
             .post_weapi(
                 "https://music.163.com/weapi/song/enhance/player/url/v1",
-                json!({
-                    "ids": format!("[{song_id}]"),
-                    "level": quality.as_api_str(),
-                    "encodeType": "flac",
-                }),
+                json!({ "ids": format!("[{song_id}]"), "level": quality.as_api_str(), "encodeType": "flac" }),
                 true,
                 &[("os", "pc")],
             )
             .await?;
-
-        let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
-        if code != 200 {
-            return Err(anyhow!("song/url/v1 returned code {code}"));
-        }
+        check_code(&val, "song/url/v1")?;
         let entry = val.pointer("/data/0");
         let url = entry
             .and_then(|d| d.get("url"))
@@ -631,6 +511,19 @@ impl NeteaseClient {
             _ => Ok(QrPollStatus::Unknown(code, msg)),
         }
     }
+}
+
+fn check_code(val: &Value, api: &str) -> Result<()> {
+    let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code != 200 {
+        return Err(anyhow!("{api} returned code {code}"));
+    }
+    Ok(())
+}
+
+fn parse_song_list(arr: Option<&Vec<Value>>) -> Vec<Track> {
+    arr.map(|items| items.iter().filter_map(parse_short_song).collect())
+        .unwrap_or_default()
 }
 
 fn parse_short_song(item: &Value) -> Option<Track> {

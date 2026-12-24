@@ -147,12 +147,7 @@ fn render_slim_player_line(f: &mut Frame, app: &App, area: Rect) {
         PlaybackState::Stopped => ("■", CONSOLE_DIM),
     };
 
-    let ratio = if app.duration_secs > 0.1 {
-        app.position_secs / app.duration_secs
-    } else {
-        0.0
-    };
-    let [bar_filled, bar_empty] = progress_spans(ratio, 16, CARD_PURPLE, PURE_BLACK);
+    let [bar_filled, bar_empty] = progress_spans(app.progress_ratio(), 16, CARD_PURPLE, PURE_BLACK);
 
     let line = Line::from(vec![
         Span::styled(format!("  {icon} "), Style::default().fg(icon_color).bg(PURE_BLACK)),
@@ -216,40 +211,10 @@ fn render_minibuffer(f: &mut Frame, app: &App, echo_area: Rect, full_area: Rect)
             }
         }
         MinibufferMode::Prompt { prompt, input, .. } => {
-            let line = Line::from(vec![
-                Span::raw("  "),
-                Span::styled(
-                    prompt.as_str(),
-                    Style::default()
-                        .fg(CARD_PURPLE)
-                        .bg(PURE_BLACK)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(input.as_str(), Style::default().fg(CONSOLE_LIGHT).bg(PURE_BLACK)),
-                Span::styled("▏", Style::default().fg(PHOSPHOR_GREEN).bg(PURE_BLACK)),
-            ]);
-            f.render_widget(
-                Paragraph::new(line).style(Style::default().bg(PURE_BLACK)),
-                echo_area,
-            );
+            render_prompt_line(f, prompt, input, echo_area);
         }
         MinibufferMode::CommandPalette { input, selected } => {
-            let line = Line::from(vec![
-                Span::raw("  "),
-                Span::styled(
-                    "M-x ",
-                    Style::default()
-                        .fg(CARD_PURPLE)
-                        .bg(PURE_BLACK)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(input.as_str(), Style::default().fg(CONSOLE_LIGHT).bg(PURE_BLACK)),
-                Span::styled("▏", Style::default().fg(PHOSPHOR_GREEN).bg(PURE_BLACK)),
-            ]);
-            f.render_widget(
-                Paragraph::new(line).style(Style::default().bg(PURE_BLACK)),
-                echo_area,
-            );
+            render_prompt_line(f, "M-x ", input, echo_area);
 
             let cmd_part = input.split_whitespace().next().unwrap_or("");
             let candidates: Vec<&CommandSpec> = filter_commands(cmd_part);
@@ -327,6 +292,22 @@ fn render_minibuffer(f: &mut Frame, app: &App, echo_area: Rect, full_area: Rect)
     }
 }
 
+
+fn render_prompt_line(f: &mut Frame, prompt: &str, input: &str, area: Rect) {
+    let line = Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            prompt,
+            Style::default()
+                .fg(CARD_PURPLE)
+                .bg(PURE_BLACK)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(input, Style::default().fg(CONSOLE_LIGHT).bg(PURE_BLACK)),
+        Span::styled("▏", Style::default().fg(PHOSPHOR_GREEN).bg(PURE_BLACK)),
+    ]);
+    f.render_widget(Paragraph::new(line).style(Style::default().bg(PURE_BLACK)), area);
+}
 
 pub(super) fn format_mmss(secs: f64) -> String {
     let total = secs.max(0.0).round() as u64;

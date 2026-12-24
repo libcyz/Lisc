@@ -65,7 +65,7 @@ impl CookieStore {
     }
 
     pub fn get(&self, name: &str) -> Option<String> {
-        // Prefer root path "/" when duplicate cookie names exist across subpaths.
+        // 同名 Cookie 跨路径存在时优先返回根路径 "/"
         let mut fallback = None;
         for c in &self.entries {
             if c.name == name && !c.value.is_empty() {
@@ -90,7 +90,6 @@ impl CookieStore {
             if !domain.is_empty() && !domain.ends_with("163.com") {
                 continue;
             }
-            // Prefer "/" path entries over narrower subpaths
             if c.path == "/" || !map.contains_key(&c.name) {
                 map.insert(c.name.clone(), c.value.clone());
             }
@@ -104,7 +103,6 @@ impl CookieStore {
             .join("; ")
     }
 
-    /// Merge raw `Set-Cookie` header values returned by `music.163.com`.
     pub fn merge_set_cookie_headers<'a, I>(&mut self, headers: I) -> bool
     where
         I: IntoIterator<Item = &'a str>,
@@ -119,7 +117,6 @@ impl CookieStore {
         changed
     }
 
-    /// Merge raw `"MUSIC_U=...; __csrf=..."` cookie string.
     pub fn merge_cookie_string(&mut self, cookie_str: &str) -> usize {
         let mut count = 0;
         for part in cookie_str.split(';') {

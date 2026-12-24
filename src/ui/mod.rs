@@ -17,7 +17,7 @@ use crate::model::{
     BackendCmd, BackendEvent, PlayMode, PlaybackState, Playlist, Quality, Track, UserProfile,
 };
 use crate::stats::ListenStats;
-use crate::visualizer::Musializer;
+use crate::visualizer::{Musializer, SharedPcm};
 
 pub use render::render;
 
@@ -132,9 +132,20 @@ pub struct App {
 }
 
 impl App {
+    #[cfg(test)]
     pub fn new(config: &AppConfig, cmd_tx: UnboundedSender<BackendCmd>) -> Self {
+        let pcm = std::sync::Arc::new(std::sync::Mutex::new(crate::visualizer::PcmRing::new()));
+        Self::new_with_pcm(config, cmd_tx, pcm)
+    }
+
+    pub fn new_with_pcm(
+        config: &AppConfig,
+        cmd_tx: UnboundedSender<BackendCmd>,
+        shared_pcm: SharedPcm,
+    ) -> Self {
         let mut list_state = ListState::default();
         list_state.select(Some(0));
+        let musializer = Musializer::with_shared_pcm(shared_pcm);
 
         Self {
             should_quit: false,
@@ -148,7 +159,7 @@ impl App {
             avatar: AvatarCache::load(),
             kitty_placement: None,
             kitty_viz_rect: None,
-            musializer: Musializer::new(),
+            musializer,
             stats: ListenStats::load(),
             queue: Vec::new(),
             queue_playing_idx: None,
@@ -201,12 +212,18 @@ impl App {
     }
 
     pub fn display_audio_spec(&self) -> &str {
-        if let Some(spec) = &self.current_audio_spec {
-            if !spec.is_empty() {
-                return spec.as_str();
-            }
+        self.current_audio_spec
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.quality.default_spec_label())
+    }
+
+    pub fn progress_ratio(&self) -> f64 {
+        if self.duration_secs > 0.1 {
+            self.position_secs / self.duration_secs
+        } else {
+            0.0
         }
-        self.quality.default_spec_label()
     }
 
     pub fn set_echo(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -354,13 +371,9 @@ impl App {
     }
 
     pub(super) fn switch_buffer(&mut self, buf: BufferKind) {
-        if self.active_buffer != buf {
-            if buf == BufferKind::Album {
-                self.prev_buffer = self.active_buffer;
-                self.musializer.ensure_capture_started();
-            } else if self.active_buffer == BufferKind::Album {
-                self.musializer.stop_capture();
-            }
+        if self.active_buffer != buf && buf == BufferKind::Album {
+            self.prev_buffer = self.active_buffer;
+            self.musializer.invalidate_kitty();
         }
         self.active_buffer = buf;
         self.buffer_filter.clear();

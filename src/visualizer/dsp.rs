@@ -2,7 +2,8 @@ use std::f32::consts::TAU;
 
 pub const FFT_SIZE: usize = 1 << 13;
 pub const MAX_BINS: usize = 128;
-pub const CIRCLE_LUT_LEN: usize = 512;
+pub const CIRCLE_LUT_LEN: usize = 1024;
+pub const ORB_HALO_END: f32 = 0.34;
 
 #[derive(Clone, Copy, Default)]
 pub struct Complex {
@@ -253,28 +254,42 @@ pub fn halton(mut idx: usize, base: usize) -> f32 {
     r
 }
 
-/// 按距离平方 d^2 预计算 circle.fs 的整型 alpha 与亮度倍率查找表。
-/// 避免在 720p 逐像素循环内调用 sqrt 与 powf。
+/// 按距离平方 d^2 预计算柔光圆查找表（用于拖尾），避免逐像素调用 sqrt/powf。
 pub fn build_circle_lut_u8(radius: f32, power: f32) -> [(u8, u16); CIRCLE_LUT_LEN] {
     let mut lut = [(0u8, 256u16); CIRCLE_LUT_LEN];
     let inv_span = 1.0 / (0.5 - radius);
     for (idx, slot) in lut.iter_mut().enumerate() {
-        let d2 = (idx as f32 + 0.5) / (CIRCLE_LUT_LEN as f32) * 0.25;
-        let len = d2.sqrt();
-        if len >= 0.5 {
-            *slot = (0, 256);
-        } else {
+        let len = ((idx as f32 + 0.5) / (CIRCLE_LUT_LEN as f32) * 0.25).sqrt();
+        if len < 0.5 {
             let s = len - radius;
-            let f = if s <= 0.0 {
-                1.0
-            } else {
-                let t = (1.0 - s * inv_span).clamp(0.0, 1.0);
-                t.powf(power)
-            };
-            let a = ((1.5 * f).min(1.0) * 255.0).round() as u8;
-            let boost = ((1.0 + 0.5 * f) * 256.0).round() as u16;
-            *slot = (a, boost);
+            let f = if s <= 0.0 { 1.0 } else { (1.0 - s * inv_span).clamp(0.0, 1.0).powf(power) };
+            *slot = (((1.5 * f).min(1.0) * 255.0).round() as u8, ((1.0 + 0.5 * f) * 256.0).round() as u16);
         }
+    }
+    lut
+}
+
+/// 按距离平方 d^2 预计算清晰光球查找表：实心抗锯齿核心 + 中心高光 + 紧致外辉光。
+pub fn build_orb_lut_u8() -> [(u8, u16); CIRCLE_LUT_LEN] {
+    const CORE_R: f32 = 0.112;
+    const EDGE_W: f32 = 0.022;
+
+    let mut lut = [(0u8, 256u16); CIRCLE_LUT_LEN];
+    for (idx, slot) in lut.iter_mut().enumerate() {
+        let d = ((idx as f32 + 0.5) / (CIRCLE_LUT_LEN as f32) * 0.25).sqrt();
+        if d >= ORB_HALO_END {
+            continue;
+        }
+        // smoothstep 平滑过渡约 2px 球体边缘，避免锯齿同时保留清晰圆形轮廓
+        let u = ((d - CORE_R) / EDGE_W).clamp(0.0, 1.0);
+        let body = 1.0 - u * u * (3.0 - 2.0 * u);
+        let halo_t = (1.0 - (d - CORE_R).max(0.0) / (ORB_HALO_END - CORE_R)).clamp(0.0, 1.0);
+        let halo = 0.42 * halo_t.powf(3.2);
+        let alpha = body.max(halo).clamp(0.0, 1.0);
+        // 球心向边缘柔和衰减的高光增益，增强球体立体感
+        let center = (1.0 - (d / (CORE_R + EDGE_W)).powi(2)).max(0.0);
+        let boost = 1.0 + 0.50 * center + 0.12 * halo;
+        *slot = ((alpha * 255.0).round() as u8, (boost * 256.0).round() as u16);
     }
     lut
 }

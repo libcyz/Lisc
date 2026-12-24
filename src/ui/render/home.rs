@@ -243,15 +243,9 @@ fn render_console_pane(f: &mut Frame, app: &App, area: Rect) {
         ]),
     ];
 
-    // 播放曲目正下方仅显示纯进度条
     if app.now_playing.is_some() {
-        let ratio = if app.duration_secs > 0.1 {
-            app.position_secs / app.duration_secs
-        } else {
-            0.0
-        };
         let [filled, empty] =
-            progress_spans(ratio, area.width as usize, PHOSPHOR_GREEN, PURE_BLACK);
+            progress_spans(app.progress_ratio(), area.width as usize, PHOSPHOR_GREEN, PURE_BLACK);
         body_lines.push(Line::from(vec![filled, empty]));
     }
 

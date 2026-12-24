@@ -4,19 +4,19 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::{merge_recent, App, BufferKind, MinibufferMode, PromptAction};
 use crate::config::expand_tilde;
-use crate::keymap::{filter_commands, CommandId, KeyLookup};
+use crate::keymap::{command_by_name, filter_commands, CommandId, KeyLookup};
 use crate::model::{BackendCmd, PlayMode, Quality};
 
 impl App {
+    /// 按键分发入口：依次处理 Minibuffer、页面单键快捷操作与 Emacs 组合键状态机。
     pub fn handle_key_event(&mut self, ev: KeyEvent) {
-        // Minibuffer 激活时优先接管所有键盘输入
         if self.minibuffer != MinibufferMode::Inactive {
             self.handle_minibuffer_key(ev);
             return;
         }
 
-        // 帮助页下按 q、回车、C-g 或 C-h 直接返回主页
-        if self.active_buffer == BufferKind::Help && self.keymap.pending_display().is_none() {
+        let no_prefix = self.keymap.pending_display().is_none();
+        if no_prefix && self.active_buffer == BufferKind::Help {
             let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
             if matches!(ev.code, KeyCode::Char('q') | KeyCode::Enter)
                 || (ctrl && matches!(ev.code, KeyCode::Char('g') | KeyCode::Char('h')))
@@ -26,72 +26,57 @@ impl App {
             }
         }
 
-        // 主页单键直达 r/p/h/q
-        if self.active_buffer == BufferKind::Home
-            && self.keymap.pending_display().is_none()
-            && ev.modifiers.is_empty()
-        {
-            match ev.code {
-                KeyCode::Char('r') => {
-                    self.execute_command(CommandId::ShowRecent);
+        if no_prefix && ev.modifiers.is_empty() {
+            if self.active_buffer == BufferKind::Home {
+                let home_cmd = match ev.code {
+                    KeyCode::Char('r') => Some(CommandId::ShowRecent),
+                    KeyCode::Char('p') => Some(CommandId::ShowPlaylists),
+                    KeyCode::Char('h') => Some(CommandId::ShowHelp),
+                    KeyCode::Char('q') => Some(CommandId::Quit),
+                    _ => None,
+                };
+                if let Some(cmd) = home_cmd {
+                    self.execute_command(cmd);
                     return;
                 }
-                KeyCode::Char('p') => {
-                    self.execute_command(CommandId::ShowPlaylists);
-                    return;
-                }
-                KeyCode::Char('h') => {
-                    self.execute_command(CommandId::ShowHelp);
-                    return;
-                }
-                KeyCode::Char('q') => {
-                    self.execute_command(CommandId::Quit);
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        // 子页面下按 q 返回上一页，按 g 强制刷新
-        if self.active_buffer != BufferKind::Home
-            && self.keymap.pending_display().is_none()
-            && ev.modifiers.is_empty()
-        {
-            if ev.code == KeyCode::Char('q') {
-                self.execute_command(CommandId::PreviousBuffer);
-                return;
-            }
-            if ev.code == KeyCode::Char('g') {
-                match self.active_buffer {
-                    BufferKind::Recent => {
-                        self.send_cmd(BackendCmd::FetchRecentSongs);
+            } else {
+                match ev.code {
+                    KeyCode::Char('q') => {
+                        self.execute_command(CommandId::PreviousBuffer);
+                        return;
                     }
-                    BufferKind::Playlists => {
-                        self.send_cmd(BackendCmd::FetchUserPlaylists);
-                    }
-                    BufferKind::Daily => {
-                        self.send_cmd(BackendCmd::FetchDailyRecommend);
+                    KeyCode::Char('g') => {
+                        match self.active_buffer {
+                            BufferKind::Recent => self.send_cmd(BackendCmd::FetchRecentSongs),
+                            BufferKind::Playlists => self.send_cmd(BackendCmd::FetchUserPlaylists),
+                            BufferKind::Daily => self.send_cmd(BackendCmd::FetchDailyRecommend),
+                            _ => {}
+                        }
+                        return;
                     }
                     _ => {}
                 }
-                return;
             }
         }
 
-        // 其余按键交由 Emacs 组合键状态机解析
         match self.keymap.feed(ev) {
             KeyLookup::Matched(cmd) => self.execute_command(cmd),
-            KeyLookup::Prefix(label) => {
-                self.set_persistent_echo(label, false);
-            }
-            KeyLookup::Unbound(seq) => {
-                self.set_echo(format!("{seq} is undefined (M-x 打开命令器)"), false);
-            }
+            KeyLookup::Prefix(label) => self.set_persistent_echo(label, false),
+            KeyLookup::Unbound(seq) => self.set_echo(format!("{seq} is undefined (M-x 打开命令器)"), false),
         }
+    }
+
+    fn open_prompt(&mut self, prompt: &str, input: impl Into<String>, action: PromptAction) {
+        self.minibuffer = MinibufferMode::Prompt {
+            prompt: prompt.to_string(),
+            input: input.into(),
+            action,
+        };
     }
 
     fn handle_minibuffer_key(&mut self, ev: KeyEvent) {
         let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = ev.modifiers.contains(KeyModifiers::ALT);
 
         if (ctrl && ev.code == KeyCode::Char('g')) || ev.code == KeyCode::Esc {
             self.minibuffer = MinibufferMode::Inactive;
@@ -111,13 +96,9 @@ impl App {
                             None => (typed.as_str(), None),
                         };
                         let chosen = if arg.is_some() {
-                            crate::keymap::command_by_name(head)
-                                .or_else(|| candidates.first().copied())
+                            command_by_name(head).or_else(|| candidates.first().copied())
                         } else {
-                            candidates
-                                .get(*selected)
-                                .copied()
-                                .or_else(|| candidates.first().copied())
+                            candidates.get(*selected).copied().or_else(|| candidates.first().copied())
                         };
                         self.minibuffer = MinibufferMode::Inactive;
                         if let Some(spec) = chosen {
@@ -132,22 +113,12 @@ impl App {
                             *selected = 0;
                         }
                     }
-                    KeyCode::Down => {
+                    KeyCode::Down | KeyCode::Char('n') if ev.code == KeyCode::Down || ctrl => {
                         if !candidates.is_empty() {
                             *selected = (*selected + 1) % candidates.len();
                         }
                     }
-                    KeyCode::Up => {
-                        if !candidates.is_empty() {
-                            *selected = (*selected + candidates.len() - 1) % candidates.len();
-                        }
-                    }
-                    KeyCode::Char('n') if ctrl => {
-                        if !candidates.is_empty() {
-                            *selected = (*selected + 1) % candidates.len();
-                        }
-                    }
-                    KeyCode::Char('p') if ctrl => {
+                    KeyCode::Up | KeyCode::Char('p') if ev.code == KeyCode::Up || ctrl => {
                         if !candidates.is_empty() {
                             *selected = (*selected + candidates.len() - 1) % candidates.len();
                         }
@@ -160,7 +131,7 @@ impl App {
                         input.pop();
                         *selected = 0;
                     }
-                    KeyCode::Char(c) if !ctrl && !ev.modifiers.contains(KeyModifiers::ALT) => {
+                    KeyCode::Char(c) if !ctrl && !alt => {
                         input.push(c);
                         *selected = 0;
                     }
@@ -174,15 +145,11 @@ impl App {
                     self.minibuffer = MinibufferMode::Inactive;
                     self.finish_prompt(act, val);
                 }
-                KeyCode::Char('u') if ctrl => {
-                    input.clear();
-                }
+                KeyCode::Char('u') if ctrl => input.clear(),
                 KeyCode::Backspace => {
                     input.pop();
                 }
-                KeyCode::Char(c) if !ctrl && !ev.modifiers.contains(KeyModifiers::ALT) => {
-                    input.push(c);
-                }
+                KeyCode::Char(c) if !ctrl && !alt => input.push(c),
                 _ => {}
             },
             MinibufferMode::Inactive => {}
@@ -191,59 +158,45 @@ impl App {
 
     fn finish_prompt(&mut self, action: PromptAction, val: String) {
         match action {
-            PromptAction::SearchNetease => {
-                if !val.is_empty() {
-                    self.send_cmd(BackendCmd::SearchNetease { keyword: val });
-                }
+            PromptAction::SearchNetease if !val.is_empty() => {
+                self.send_cmd(BackendCmd::SearchNetease { keyword: val });
             }
             PromptAction::OpenLocalDir => {
-                let raw = if val.is_empty() {
-                    "~/Music".to_string()
-                } else {
-                    val
-                };
+                let raw = if val.is_empty() { "~/Music".to_string() } else { val };
                 let path = expand_tilde(&PathBuf::from(raw));
                 self.switch_buffer(BufferKind::Local);
                 self.send_cmd(BackendCmd::ScanLocalDir { path });
             }
             PromptAction::SetVolume => match val.parse::<i64>() {
                 Ok(v) => {
-                    let clamped = v.clamp(0, 130);
-                    self.volume = clamped;
-                    self.send_cmd(BackendCmd::SetVolume(clamped));
-                    self.set_echo(format!("VOL {clamped}%"), false);
+                    self.volume = v.clamp(0, 130);
+                    self.send_cmd(BackendCmd::SetVolume(self.volume));
+                    self.set_echo(format!("VOL {}%", self.volume), false);
                 }
                 Err(_) => self.set_echo("请输入 0-130 之间的数字", true),
             },
             PromptAction::Seek => {
-                if let Some(rest) = val.strip_prefix('+') {
-                    if let Ok(sec) = rest.parse::<f64>() {
-                        self.send_cmd(BackendCmd::SeekRelative(sec));
-                        return;
-                    }
+                let parsed = if let Some(rest) = val.strip_prefix('+') {
+                    rest.parse::<f64>().ok().map(BackendCmd::SeekRelative)
                 } else if let Some(rest) = val.strip_prefix('-') {
-                    if let Ok(sec) = rest.parse::<f64>() {
-                        self.send_cmd(BackendCmd::SeekRelative(-sec));
-                        return;
-                    }
-                } else if let Ok(sec) = val.parse::<f64>() {
-                    self.send_cmd(BackendCmd::SeekAbsolute(sec));
-                    return;
+                    rest.parse::<f64>().ok().map(|s| BackendCmd::SeekRelative(-s))
+                } else {
+                    val.parse::<f64>().ok().map(BackendCmd::SeekAbsolute)
+                };
+                match parsed {
+                    Some(cmd) => self.send_cmd(cmd),
+                    None => self.set_echo("无效跳转值，示例: 90 或 +15 或 -15", true),
                 }
-                self.set_echo("无效跳转值，示例: 90 或 +15 或 -15", true);
             }
-            PromptAction::SetQuality => {
-                if let Some(q) = Quality::parse(&val) {
+            PromptAction::SetQuality => match Quality::parse(&val) {
+                Some(q) => {
                     self.quality = q;
                     self.set_echo(format!("音质: {}", q.as_api_str()), false);
-                } else {
-                    self.set_echo("可选音质: standard / higher / exhigh / lossless / hires", true);
                 }
-            }
-            PromptAction::LoginCookie => {
-                if !val.is_empty() {
-                    self.send_cmd(BackendCmd::LoginWithCookieString(val));
-                }
+                None => self.set_echo("可选音质: standard / higher / exhigh / lossless / hires", true),
+            },
+            PromptAction::LoginCookie if !val.is_empty() => {
+                self.send_cmd(BackendCmd::LoginWithCookieString(val));
             }
             PromptAction::FilterBuffer => {
                 self.buffer_filter = val;
@@ -254,49 +207,34 @@ impl App {
                     self.set_echo(format!("filter: {}", self.buffer_filter), false);
                 }
             }
+            _ => {}
         }
     }
 
     pub fn execute_command_with_arg(&mut self, cmd: CommandId, arg: Option<String>) {
         if let Some(val) = arg {
-            match cmd {
-                CommandId::SearchNetease => {
-                    self.finish_prompt(PromptAction::SearchNetease, val);
-                    return;
-                }
-                CommandId::OpenLocalDir => {
-                    self.finish_prompt(PromptAction::OpenLocalDir, val);
-                    return;
-                }
-                CommandId::VolumePrompt => {
-                    self.finish_prompt(PromptAction::SetVolume, val);
-                    return;
-                }
-                CommandId::SeekPrompt => {
-                    self.finish_prompt(PromptAction::Seek, val);
-                    return;
-                }
-                CommandId::QualityPrompt => {
-                    self.finish_prompt(PromptAction::SetQuality, val);
-                    return;
-                }
-                CommandId::LoginWithCookie => {
-                    self.finish_prompt(PromptAction::LoginCookie, val);
-                    return;
-                }
+            let prompt_action = match cmd {
+                CommandId::SearchNetease => Some(PromptAction::SearchNetease),
+                CommandId::OpenLocalDir => Some(PromptAction::OpenLocalDir),
+                CommandId::VolumePrompt => Some(PromptAction::SetVolume),
+                CommandId::SeekPrompt => Some(PromptAction::Seek),
+                CommandId::QualityPrompt => Some(PromptAction::SetQuality),
+                CommandId::LoginWithCookie => Some(PromptAction::LoginCookie),
                 CommandId::CyclePlayMode => {
-                    if let Some(mode) = PlayMode::parse(&val) {
-                        self.play_mode = mode;
-                        self.set_echo(format!("播放模式: {}", self.play_mode.as_str()), false);
-                    } else {
-                        self.set_echo(
-                            "可选模式: list-loop / single-loop / shuffle / ordered",
-                            true,
-                        );
+                    match PlayMode::parse(&val) {
+                        Some(mode) => {
+                            self.play_mode = mode;
+                            self.set_echo(format!("播放模式: {}", self.play_mode.as_str()), false);
+                        }
+                        None => self.set_echo("可选模式: list-loop / single-loop / shuffle / ordered", true),
                     }
                     return;
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(action) = prompt_action {
+                self.finish_prompt(action, val);
+                return;
             }
         }
         self.execute_command(cmd);
@@ -305,15 +243,11 @@ impl App {
     pub fn execute_command(&mut self, cmd: CommandId) {
         match cmd {
             CommandId::ExecuteExtendedCommand => {
-                self.minibuffer = MinibufferMode::CommandPalette {
-                    input: String::new(),
-                    selected: 0,
-                };
+                self.minibuffer = MinibufferMode::CommandPalette { input: String::new(), selected: 0 };
             }
             CommandId::KeyboardQuit => {
                 self.keymap.clear_pending();
-                if self.web_login_url.is_some() {
-                    self.web_login_url = None;
+                if self.web_login_url.take().is_some() {
                     self.send_cmd(BackendCmd::CancelWebQrLogin);
                 } else if !self.buffer_filter.is_empty() {
                     self.buffer_filter.clear();
@@ -324,28 +258,22 @@ impl App {
                 }
             }
             CommandId::ShowHelp => {
-                if self.active_buffer == BufferKind::Help {
-                    self.switch_buffer(BufferKind::Home);
-                } else {
-                    self.switch_buffer(BufferKind::Help);
-                }
+                let target = if self.active_buffer == BufferKind::Help { BufferKind::Home } else { BufferKind::Help };
+                self.switch_buffer(target);
             }
             CommandId::Quit => {
-                self.musializer.stop_capture();
                 self.stats.save();
                 self.send_cmd(BackendCmd::Shutdown);
                 self.should_quit = true;
             }
             CommandId::GoHome => self.switch_buffer(BufferKind::Home),
-            CommandId::ShowAlbum => {
-                if self.active_buffer != BufferKind::Album {
-                    self.switch_buffer(BufferKind::Album);
-                }
+            CommandId::ShowAlbum if self.active_buffer != BufferKind::Album => {
+                self.switch_buffer(BufferKind::Album);
             }
+            CommandId::ShowAlbum => {}
             CommandId::ShowRecent => {
                 self.switch_buffer(BufferKind::Recent);
                 self.recent_tracks = merge_recent(&self.session_recent, &self.recent_tracks);
-                // 无条件实时拉取网易云最近播放
                 self.send_cmd(BackendCmd::FetchRecentSongs);
             }
             CommandId::NextLine => self.move_selection(1),
@@ -366,97 +294,59 @@ impl App {
             CommandId::ActivateItem => self.activate_selected(),
             CommandId::AppendToQueue => self.enqueue_selected(),
             CommandId::FilterBuffer => {
-                if self.active_buffer != BufferKind::Home && self.active_buffer != BufferKind::Help
-                {
-                    self.minibuffer = MinibufferMode::Prompt {
-                        prompt: "I-search: ".to_string(),
-                        input: self.buffer_filter.clone(),
-                        action: PromptAction::FilterBuffer,
-                    };
+                if !matches!(self.active_buffer, BufferKind::Home | BufferKind::Help) {
+                    let cur = self.buffer_filter.clone();
+                    self.open_prompt("I-search: ", cur, PromptAction::FilterBuffer);
                 }
             }
-            CommandId::SwitchBuffer => {
-                let next = self.active_buffer.next_ring();
-                self.switch_buffer(next);
-            }
+            CommandId::SwitchBuffer => self.switch_buffer(self.active_buffer.next_ring()),
             CommandId::PreviousBuffer => match self.active_buffer {
                 BufferKind::Album => {
-                    let back = if self.prev_buffer == BufferKind::Album {
-                        BufferKind::Home
-                    } else {
-                        self.prev_buffer
-                    };
+                    let back = if self.prev_buffer == BufferKind::Album { BufferKind::Home } else { self.prev_buffer };
                     self.switch_buffer(back);
                 }
                 BufferKind::PlaylistTracks => self.switch_buffer(BufferKind::Playlists),
                 _ => self.switch_buffer(BufferKind::Home),
             },
             CommandId::TogglePlay => {
-                if self.now_playing.is_none() {
-                    if !self.queue.is_empty() {
-                        self.play_queue_index(0);
-                    } else if !self.recent_tracks.is_empty() {
-                        self.queue = self.recent_tracks.clone();
-                        self.play_queue_index(0);
-                    } else if !self.local_tracks.is_empty() {
-                        self.queue = self.local_tracks.clone();
-                        self.play_queue_index(0);
-                    } else {
-                        self.set_echo("队列为空：按 r 打开最近播放或 p 打开歌单", false);
-                    }
-                } else {
+                if self.now_playing.is_some() {
                     self.send_cmd(BackendCmd::TogglePause);
+                } else if !self.queue.is_empty() {
+                    self.play_queue_index(0);
+                } else if !self.recent_tracks.is_empty() {
+                    self.queue = self.recent_tracks.clone();
+                    self.play_queue_index(0);
+                } else if !self.local_tracks.is_empty() {
+                    self.queue = self.local_tracks.clone();
+                    self.play_queue_index(0);
+                } else {
+                    self.set_echo("队列为空：按 r 打开最近播放或 p 打开歌单", false);
                 }
             }
-            CommandId::StopPlayback => {
-                self.send_cmd(BackendCmd::Stop);
-            }
+            CommandId::StopPlayback => self.send_cmd(BackendCmd::Stop),
             CommandId::NextTrack => self.advance_track(false),
             CommandId::PreviousTrack => self.previous_track(),
-            CommandId::SeekForward => {
-                if self.now_playing.is_some() {
-                    self.send_cmd(BackendCmd::SeekRelative(5.0));
-                }
-            }
-            CommandId::SeekBackward => {
-                if self.now_playing.is_some() {
-                    self.send_cmd(BackendCmd::SeekRelative(-5.0));
-                }
-            }
-            CommandId::SeekPrompt => {
-                self.minibuffer = MinibufferMode::Prompt {
-                    prompt: "Seek (secs or +/-delta): ".to_string(),
-                    input: String::new(),
-                    action: PromptAction::Seek,
-                };
-            }
-            CommandId::VolumeUp => {
-                self.volume = (self.volume + 5).min(130);
-                self.send_cmd(BackendCmd::SetVolume(self.volume));
-                self.set_echo(format!("VOL {}%", self.volume), false);
-            }
-            CommandId::VolumeDown => {
-                self.volume = (self.volume - 5).max(0);
+            CommandId::SeekForward if self.now_playing.is_some() => self.send_cmd(BackendCmd::SeekRelative(5.0)),
+            CommandId::SeekBackward if self.now_playing.is_some() => self.send_cmd(BackendCmd::SeekRelative(-5.0)),
+            CommandId::SeekForward | CommandId::SeekBackward => {}
+            CommandId::SeekPrompt => self.open_prompt("Seek (secs or +/-delta): ", "", PromptAction::Seek),
+            CommandId::VolumeUp | CommandId::VolumeDown => {
+                let delta = if cmd == CommandId::VolumeUp { 5 } else { -5 };
+                self.volume = (self.volume + delta).clamp(0, 130);
                 self.send_cmd(BackendCmd::SetVolume(self.volume));
                 self.set_echo(format!("VOL {}%", self.volume), false);
             }
             CommandId::VolumePrompt => {
-                self.minibuffer = MinibufferMode::Prompt {
-                    prompt: "Set volume (0-130): ".to_string(),
-                    input: self.volume.to_string(),
-                    action: PromptAction::SetVolume,
-                };
+                let cur = self.volume.to_string();
+                self.open_prompt("Set volume (0-130): ", cur, PromptAction::SetVolume);
             }
             CommandId::CyclePlayMode => {
                 self.play_mode = self.play_mode.next();
                 self.set_echo(format!("播放模式: {}", self.play_mode.as_str()), false);
             }
             CommandId::QualityPrompt => {
-                self.minibuffer = MinibufferMode::Prompt {
-                    prompt: "Quality (standard/higher/exhigh/lossless/hires): ".to_string(),
-                    input: self.quality.as_api_str().to_string(),
-                    action: PromptAction::SetQuality,
-                };
+                let cur = self.quality.as_api_str();
+                self.open_prompt("Quality (standard/higher/exhigh/lossless/hires): ", cur, PromptAction::SetQuality);
             }
             CommandId::ShowQueue => self.switch_buffer(BufferKind::Queue),
             CommandId::ShowPlaylists => {
@@ -470,11 +360,8 @@ impl App {
                 self.send_cmd(BackendCmd::FetchDailyRecommend);
             }
             CommandId::SearchNetease => {
-                self.minibuffer = MinibufferMode::Prompt {
-                    prompt: "Search: ".to_string(),
-                    input: self.search_keyword.clone(),
-                    action: PromptAction::SearchNetease,
-                };
+                let cur = self.search_keyword.clone();
+                self.open_prompt("Search: ", cur, PromptAction::SearchNetease);
             }
             CommandId::OpenLocalDir => {
                 let default_dir = self
@@ -482,26 +369,11 @@ impl App {
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "~/Music".to_string());
-                self.minibuffer = MinibufferMode::Prompt {
-                    prompt: "Local dir/file: ".to_string(),
-                    input: default_dir,
-                    action: PromptAction::OpenLocalDir,
-                };
+                self.open_prompt("Local dir/file: ", default_dir, PromptAction::OpenLocalDir);
             }
-            CommandId::WebQrLogin => {
-                self.send_cmd(BackendCmd::StartWebQrLogin);
-            }
-            CommandId::LoginWithCookie => {
-                self.minibuffer = MinibufferMode::Prompt {
-                    prompt: "Cookie (MUSIC_U=...): ".to_string(),
-                    input: String::new(),
-                    action: PromptAction::LoginCookie,
-                };
-            }
-            CommandId::ReloadCookieFile => {
-                self.send_cmd(BackendCmd::ReloadCookie);
-            }
+            CommandId::WebQrLogin => self.send_cmd(BackendCmd::StartWebQrLogin),
+            CommandId::LoginWithCookie => self.open_prompt("Cookie (MUSIC_U=...): ", "", PromptAction::LoginCookie),
+            CommandId::ReloadCookieFile => self.send_cmd(BackendCmd::ReloadCookie),
         }
     }
-
 }

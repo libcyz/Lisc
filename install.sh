@@ -70,13 +70,7 @@ install_from_source() {
 }
 
 check_runtime_deps() {
-    if ! command -v mpv >/dev/null 2>&1; then
-        log "Warning: 'mpv' is required for audio playback."
-        log "  Fedora: sudo dnf install mpv"
-        log "  Debian/Ubuntu: sudo apt install mpv"
-        log "  Arch: sudo pacman -S mpv"
-        log "  macOS: brew install mpv"
-    fi
+    log "Built-in native C audio engine enabled (no external mpv/parec required)."
 }
 
 main() {
