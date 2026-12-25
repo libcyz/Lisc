@@ -443,6 +443,46 @@ impl NeteaseClient {
         self.post_weblog(logs).await
     }
 
+    pub async fn like_song(&self, song_id: i64, like: bool) -> Result<()> {
+        let val = self
+            .post_weapi(
+                "https://music.163.com/weapi/radio/like",
+                json!({
+                    "alg": "itembased",
+                    "trackId": song_id.to_string(),
+                    "like": like,
+                    "time": "3",
+                }),
+                true,
+                &[("os", "pc")],
+            )
+            .await?;
+        check_code(&val, "radio/like")
+    }
+
+    pub async fn add_to_playlist(&self, playlist_id: i64, song_id: i64) -> Result<bool> {
+        let val = self
+            .post_weapi(
+                "https://music.163.com/weapi/playlist/manipulate/tracks",
+                json!({
+                    "op": "add",
+                    "pid": playlist_id.to_string(),
+                    "trackIds": format!("[{song_id}]"),
+                    "imme": "true",
+                }),
+                true,
+                &[("os", "pc")],
+            )
+            .await?;
+        let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        let status = val.get("status").and_then(Value::as_i64).unwrap_or(code);
+        if code == 502 || status == 502 {
+            return Ok(false);
+        }
+        check_code(&val, "playlist/manipulate/tracks")?;
+        Ok(true)
+    }
+
     /// 申请扫码登录的 unikey 与二维码链接。
     pub async fn qr_get_key(&self) -> Result<(String, String)> {
         let val = self

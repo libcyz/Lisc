@@ -275,6 +275,40 @@ pub async fn run_worker<P: AudioBackend>(
                 });
             }
 
+            BackendCmd::LikeTrack { song_id, title } => {
+                let cl = client.clone();
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    match cl.like_song(song_id, true).await {
+                        Ok(()) => emit(&tx, BackendEvent::Status(format!("已标记为喜爱: {title}"))),
+                        Err(e) => emit(&tx, BackendEvent::Error(format!("标记喜爱失败: {e}"))),
+                    }
+                });
+            }
+
+            BackendCmd::AddToPlaylist {
+                playlist_id,
+                playlist_name,
+                song_id,
+                title,
+            } => {
+                let cl = client.clone();
+                let tx = event_tx.clone();
+                tokio::spawn(async move {
+                    match cl.add_to_playlist(playlist_id, song_id).await {
+                        Ok(true) => emit(
+                            &tx,
+                            BackendEvent::Status(format!("已添加到「{playlist_name}」: {title}")),
+                        ),
+                        Ok(false) => emit(
+                            &tx,
+                            BackendEvent::Status(format!("歌曲已在「{playlist_name}」中: {title}")),
+                        ),
+                        Err(e) => emit(&tx, BackendEvent::Error(format!("添加到歌单失败: {e}"))),
+                    }
+                });
+            }
+
             BackendCmd::ReportPlayEnd {
                 song_id,
                 played_secs,

@@ -70,6 +70,10 @@ pub enum PromptAction {
     SetQuality,
     LoginCookie,
     FilterBuffer,
+    AddToPlaylist {
+        song_id: i64,
+        title: String,
+    },
 }
 
 pub struct App {
@@ -531,6 +535,19 @@ impl App {
                     self.set_echo(format!("filter: {}", self.buffer_filter), false);
                 }
             }
+            PromptAction::AddToPlaylist { song_id, title } if !val.is_empty() => {
+                match self.resolve_playlist(&val) {
+                    Some((pid, pname)) => {
+                        self.send_cmd(BackendCmd::AddToPlaylist {
+                            playlist_id: pid,
+                            playlist_name: pname,
+                            song_id,
+                            title,
+                        });
+                    }
+                    None => self.set_echo(format!("未匹配到歌单「{val}」"), true),
+                }
+            }
             _ => {}
         }
     }
@@ -551,6 +568,13 @@ impl App {
                     true,
                 ),
             }
+            return;
+        }
+        if cmd == CommandId::AddToPlaylist {
+            let Some((song_id, title)) = self.target_netease_track() else {
+                return;
+            };
+            self.finish_prompt(PromptAction::AddToPlaylist { song_id, title }, val);
             return;
         }
         let action = match cmd {
@@ -628,6 +652,28 @@ impl App {
             }
             CommandId::ActivateItem => self.activate_selected(),
             CommandId::AppendToQueue => self.enqueue_selected(),
+            CommandId::LikeTrack => {
+                let Some((song_id, title)) = self.target_netease_track() else {
+                    return;
+                };
+                self.send_cmd(BackendCmd::LikeTrack { song_id, title });
+            }
+            CommandId::AddToPlaylist => {
+                let Some((song_id, title)) = self.target_netease_track() else {
+                    return;
+                };
+                if self.playlists.is_empty() {
+                    if self.user.is_some() {
+                        self.send_cmd(BackendCmd::FetchUserPlaylists);
+                        self.set_echo("正在加载歌单列表，请稍后重试", false);
+                    } else {
+                        self.set_echo("尚未登录网易云，请按 C-x l 登录", true);
+                    }
+                    return;
+                }
+                let prompt = format!("Add to playlist (1-{} or name): ", self.playlists.len());
+                self.open_prompt(&prompt, "", PromptAction::AddToPlaylist { song_id, title });
+            }
             CommandId::FilterBuffer => {
                 if !matches!(self.active_buffer, BufferKind::Home | BufferKind::Help) {
                     let cur = self.buffer_filter.clone();
@@ -918,6 +964,54 @@ impl App {
         }
     }
 
+    fn target_netease_track(&mut self) -> Option<(i64, String)> {
+        let track = self
+            .selected
+            .and_then(|vis| {
+                let tracks = self.current_tracks()?;
+                let idx = *self.filtered_track_indices(tracks).get(vis)?;
+                Some(tracks[idx].clone())
+            })
+            .or_else(|| self.now_playing.clone());
+        let Some(track) = track else {
+            self.set_echo("当前无选中或播放中的曲目", false);
+            return None;
+        };
+        match track.source {
+            TrackSource::Netease(id) => Some((id, track.display_title())),
+            TrackSource::Local(_) => {
+                self.set_echo("仅网易云曲目支持此操作", true);
+                None
+            }
+        }
+    }
+
+    fn resolve_playlist(&self, query: &str) -> Option<(i64, String)> {
+        let q = query.trim();
+        if let Ok(n) = q.strip_prefix('#').unwrap_or(q).parse::<usize>() {
+            if n >= 1 && n <= self.playlists.len() {
+                let pl = &self.playlists[n - 1];
+                return Some((pl.id, pl.name.clone()));
+            }
+        }
+        let low = q.to_ascii_lowercase();
+        let found = self
+            .playlists
+            .iter()
+            .find(|p| p.name.to_ascii_lowercase() == low)
+            .or_else(|| {
+                self.playlists
+                    .iter()
+                    .find(|p| p.name.to_ascii_lowercase().starts_with(&low))
+            })
+            .or_else(|| {
+                self.playlists
+                    .iter()
+                    .find(|p| p.name.to_ascii_lowercase().contains(&low))
+            })?;
+        Some((found.id, found.name.clone()))
+    }
+
     fn report_track_end(&self, completed: bool) {
         let Some(prev) = &self.now_playing else {
             return;
@@ -1027,5 +1121,43 @@ mod tests {
         app.play_mode = PlayMode::Ordered;
         app.advance_track(true);
         assert_eq!(app.playback_state, PlaybackState::Stopped);
+    }
+
+    #[test]
+    fn test_like_and_add_to_playlist_commands() {
+        let cfg = AppConfig::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(&cfg, tx);
+        app.playlists = vec![
+            Playlist { id: 10, name: "我喜欢的音乐".into(), track_count: 5 },
+            Playlist { id: 20, name: "Night Coding".into(), track_count: 12 },
+        ];
+        app.now_playing = Some(Track {
+            source: TrackSource::Netease(999),
+            name: "Zeta".into(),
+            artist: "Vincent".into(),
+            album: String::new(),
+            duration_ms: 180_000,
+            audio_spec: None,
+            cover_url: None,
+        });
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('l'), false, true));
+        assert!(matches!(
+            rx.try_recv().ok(),
+            Some(BackendCmd::LikeTrack { song_id: 999, .. })
+        ));
+
+        app.execute_command_with_arg(CommandId::AddToPlaylist, Some("2".into()));
+        assert!(matches!(
+            rx.try_recv().ok(),
+            Some(BackendCmd::AddToPlaylist { playlist_id: 20, song_id: 999, .. })
+        ));
+
+        app.execute_command_with_arg(CommandId::AddToPlaylist, Some("night".into()));
+        assert!(matches!(
+            rx.try_recv().ok(),
+            Some(BackendCmd::AddToPlaylist { playlist_id: 20, song_id: 999, .. })
+        ));
     }
 }

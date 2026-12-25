@@ -1,0 +1,47 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct FSIn {
+    float2 local [[user(loc0)]];
+    float4 color [[user(loc1)]];
+    float  kind  [[user(loc2)]];
+};
+
+fragment float4 main0(FSIn in [[stage_in]]) {
+    float d = length(in.local);
+
+    /* kind 0: crisp SDF orb + fuller subtle rim halo */
+    float core_r = 0.118;
+    float edge_w = max(in.color.a, 0.006);
+    float u = clamp((d - core_r) / edge_w, 0.0, 1.0);
+    float body = 1.0 - u * u * (3.0 - 2.0 * u);
+    float ht = clamp(1.0 - max(d - core_r, 0.0) / (0.275 - core_r), 0.0, 1.0);
+    float halo = 0.28 * ht * ht * sqrt(ht);
+    float o_a = (d < 0.275) ? clamp(max(body, halo), 0.0, 1.0) : 0.0;
+    float cr = d / (core_r + edge_w);
+    float center = max(1.0 - cr * cr, 0.0);
+    float o_boost = 1.0 + 0.45 * center + 0.12 * halo;
+    float4 orb_col = float4(min(in.color.rgb * o_boost, float3(1.0)), o_a);
+
+    /* kind 1: sleek motion smear */
+    float sl = 0.5 * d;
+    float st = clamp(1.0 - max(sl - 0.24, 0.0) / 0.26, 0.0, 1.0);
+    float sf = (sl < 0.5) ? (st * st * st * sqrt(st)) : 0.0;
+    float s_a = min(1.5 * sf, 1.0);
+    float s_boost = 1.0 + 0.5 * sf;
+    float4 smear_col = float4(min(in.color.rgb * s_boost, float3(1.0)), s_a);
+
+    /* kind 2: crisp vertical frequency stem */
+    float stem_cov = clamp(1.0 - max(abs(in.local.x) - in.color.a, 0.0) / 0.75, 0.0, 1.0);
+    float4 stem_col = float4(in.color.rgb, stem_cov);
+
+    /* kind 3: crisp AA rounded quarter-corner (local in [0, 1]^2, color.a = aa) */
+    float c_aa = clamp(in.color.a, 0.01, 0.25);
+    float cu = clamp((d - (1.0 - c_aa)) / c_aa, 0.0, 1.0);
+    float c_cov = 1.0 - cu * cu * (3.0 - 2.0 * cu);
+    float4 corner_col = float4(in.color.rgb, c_cov);
+
+    float4 stem_or_corner = (in.kind < 2.5) ? stem_col : corner_col;
+    float4 non_orb = (in.kind < 1.5) ? smear_col : stem_or_corner;
+    return (in.kind < 0.5) ? orb_col : non_orb;
+}

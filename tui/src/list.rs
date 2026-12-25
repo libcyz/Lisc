@@ -201,6 +201,7 @@ pub fn render_help_view(f: &mut Frame, app: &App, area: Rect) {
         help_row("M-< / M->", "顶部 / 底部   RET 播放 · q 返回"),
         help_row("C-s / g", "过滤列表 / 刷新"),
         help_row("M-a / C-x b", "加入队列 / 切换页面"),
+        help_row("M-l / M-c", "标记喜爱 / 添加到歌单"),
         help_row("C-x s / d", "搜索 / 每日推荐"),
         help_row("C-x C-f", "本地音乐"),
         help_row("C-x l", "网页扫码登录"),

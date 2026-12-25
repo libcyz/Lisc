@@ -25,7 +25,7 @@ const RASTER_STRIPES: usize = 8;
 const BG_U8: u8 = 21;
 
 const CIRCLE_LUT_LEN: usize = 1024;
-const ORB_HALO_END: f32 = 0.21;
+const ORB_HALO_END: f32 = 0.275;
 const ORB_MAX_D2: f32 = ORB_HALO_END * ORB_HALO_END;
 const CIRCLE_VIS_RATIO: f32 = ORB_HALO_END * 2.0;
 
@@ -651,10 +651,10 @@ fn build_orb_lut_u8() -> [(u8, u16); CIRCLE_LUT_LEN] {
         let u = ((d - CORE_R) / EDGE_W).clamp(0.0, 1.0);
         let body = 1.0 - u * u * (3.0 - 2.0 * u);
         let halo_t = (1.0 - (d - CORE_R).max(0.0) / (ORB_HALO_END - CORE_R)).clamp(0.0, 1.0);
-        let halo = 0.15 * halo_t.powf(3.0);
+        let halo = 0.28 * halo_t.powf(2.5);
         let alpha = body.max(halo).clamp(0.0, 1.0);
         let center = (1.0 - (d / (CORE_R + EDGE_W)).powi(2)).max(0.0);
-        let boost = 1.0 + 0.45 * center + 0.08 * halo;
+        let boost = 1.0 + 0.45 * center + 0.12 * halo;
         *slot = ((alpha * 255.0).round() as u8, (boost * 256.0).round() as u16);
     }
     lut

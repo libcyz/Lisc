@@ -1,6 +1,6 @@
 [package]
 name = "lisc"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Low-memory Emacs-style terminal NetEase Cloud Music & local audio player"
 

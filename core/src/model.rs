@@ -168,6 +168,8 @@ pub enum BackendCmd {
     SearchNetease { keyword: String },
     ScanLocalDir { path: PathBuf },
     PlayTrack { track: Track, quality: Quality },
+    LikeTrack { song_id: i64, title: String },
+    AddToPlaylist { playlist_id: i64, playlist_name: String, song_id: i64, title: String },
     ReportPlayEnd { song_id: i64, played_secs: u64, completed: bool },
     TogglePause,
     Stop,

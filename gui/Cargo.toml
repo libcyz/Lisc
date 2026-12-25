@@ -1,0 +1,18 @@
+[package]
+name = "lisc-gui"
+version = "0.2.0"
+edition = "2021"
+description = "Low-memory Emacs-style SDL3 + SDL_gpu desktop frontend for Lisc"
+
+[dependencies]
+lisc-core = { path = "../core" }
+ab_glyph = "0.2"
+anyhow = "1.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+sdl3-sys = { version = "0.7", default-features = false, features = ["no-link"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[build-dependencies]
+cmake = "0.1"
+rpkg-config = "0.1"
+sdl3-src = "3.4"

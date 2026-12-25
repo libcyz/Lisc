@@ -1,0 +1,20 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct FSIn {
+    float2 uv    [[user(loc0)]];
+    float4 color [[user(loc1)]];
+    float  mode  [[user(loc2)]];
+};
+
+fragment float4 main0(
+    FSIn in [[stage_in]],
+    texture2d<float> u_tex [[texture(0)]],
+    sampler u_smp [[sampler(0)]]
+) {
+    float4 tex = u_tex.sample(u_smp, in.uv);
+    float4 rgba_col = tex * in.color;
+    float4 glyph_col = float4(in.color.rgb, in.color.a * tex.r);
+    float4 sampled = (in.mode < 1.5) ? rgba_col : glyph_col;
+    return (in.mode < 0.5) ? in.color : sampled;
+}

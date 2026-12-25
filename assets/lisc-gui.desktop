@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Lisc
+Comment=Low-memory Emacs-style NetEase Cloud Music & local audio player
+Exec=lisc-gui %F
+Icon=lisc-gui
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=lisc-gui
