@@ -7,7 +7,7 @@ use reqwest::header::{HeaderMap, HeaderValue, COOKIE, ORIGIN, REFERER, USER_AGEN
 use serde_json::{json, Value};
 
 use crate::cookie::CookieStore;
-use crate::crypto::{generate_chain_id, generate_sdevice_id, weapi_encrypt};
+use crate::crypto::{eapi_encrypt, generate_chain_id, generate_sdevice_id, weapi_encrypt};
 use crate::model::{Playlist, Quality, Track, TrackSource, UserProfile};
 
 const PC_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -153,6 +153,76 @@ impl NeteaseClient {
                 let mut guard = self.cookies.lock().unwrap();
                 guard.merge_set_cookie_headers(set_cookies.iter().map(String::as_str));
             }
+        }
+
+        let text = resp.text().await.context("failed to read response body")?;
+        let val: Value = serde_json::from_str(&text)
+            .with_context(|| format!("invalid JSON from {url}: {}", &text[..text.len().min(200)]))?;
+        Ok(val)
+    }
+
+    async fn post_eapi(&self, api_path: &str, mut payload: Value) -> Result<Value> {
+        let (csrf, music_u, device_id, cookie_hdr) = {
+            let guard = self.cookies.lock().unwrap();
+            (
+                guard.get("__csrf").unwrap_or_default(),
+                guard.get("MUSIC_U").unwrap_or_default(),
+                guard.get("sDeviceId").unwrap_or_default(),
+                guard.cookie_header_for_music163(&[("os", "pc"), ("appver", "8.9.70")]),
+            )
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let header = json!({
+            "osver": "14.5",
+            "deviceId": device_id,
+            "appver": "8.9.70",
+            "versioncode": "140",
+            "mobilename": "",
+            "buildver": (now_ms / 1000).to_string(),
+            "resolution": "1920x1080",
+            "__csrf": csrf,
+            "os": "pc",
+            "channel": "",
+            "requestId": format!("{now_ms}_1001"),
+            "MUSIC_U": music_u,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("header".to_string(), Value::String(header.to_string()));
+        }
+
+        let params = eapi_encrypt(api_path, &payload.to_string());
+        let url = format!(
+            "https://interface.music.163.com{}",
+            api_path.replacen("/api/", "/eapi/", 1)
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static(PC_UA));
+        headers.insert(REFERER, HeaderValue::from_static("https://music.163.com/"));
+        if !cookie_hdr.is_empty() {
+            if let Ok(val) = HeaderValue::from_str(&cookie_hdr) {
+                headers.insert(COOKIE, val);
+            }
+        }
+
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .form(&[("params", params)])
+            .send()
+            .await
+            .with_context(|| format!("request failed: {url}"))?;
+
+        let set_cookies: Vec<String> = resp
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(ToOwned::to_owned))
+            .collect();
+        if !set_cookies.is_empty() {
+            let mut guard = self.cookies.lock().unwrap();
+            guard.merge_set_cookie_headers(set_cookies.iter().map(String::as_str));
         }
 
         let text = resp.text().await.context("failed to read response body")?;
@@ -445,16 +515,14 @@ impl NeteaseClient {
 
     pub async fn like_song(&self, song_id: i64, like: bool) -> Result<()> {
         let val = self
-            .post_weapi(
-                "https://music.163.com/weapi/radio/like",
+            .post_eapi(
+                "/api/radio/like",
                 json!({
                     "alg": "itembased",
                     "trackId": song_id.to_string(),
                     "like": like,
                     "time": "3",
                 }),
-                true,
-                &[("os", "pc")],
             )
             .await?;
         check_code(&val, "radio/like")
@@ -462,16 +530,14 @@ impl NeteaseClient {
 
     pub async fn add_to_playlist(&self, playlist_id: i64, song_id: i64) -> Result<bool> {
         let val = self
-            .post_weapi(
-                "https://music.163.com/weapi/playlist/manipulate/tracks",
+            .post_eapi(
+                "/api/playlist/manipulate/tracks",
                 json!({
                     "op": "add",
                     "pid": playlist_id.to_string(),
                     "trackIds": format!("[{song_id}]"),
                     "imme": "true",
                 }),
-                true,
-                &[("os", "pc")],
             )
             .await?;
         let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
@@ -553,7 +619,15 @@ impl NeteaseClient {
 fn check_code(val: &Value, api: &str) -> Result<()> {
     let code = val.get("code").and_then(Value::as_i64).unwrap_or(-1);
     if code != 200 {
-        return Err(anyhow!("{api} returned code {code}"));
+        let msg = val
+            .get("message")
+            .or_else(|| val.get("msg"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        return match msg {
+            Some(m) => Err(anyhow!("{api} returned code {code}: {m}")),
+            None => Err(anyhow!("{api} returned code {code}")),
+        };
     }
     Ok(())
 }
