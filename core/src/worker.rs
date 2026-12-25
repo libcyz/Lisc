@@ -5,12 +5,12 @@ use std::sync::Arc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::Mutex;
 
+use crate::audio::AudioBackend;
 use crate::config::AppConfig;
 use crate::local::{extract_local_cover_bytes, scan_local_path};
-use crate::login_web::{start_web_qr_login, WebLoginHandle};
+use crate::login::{start_web_qr_login, WebLoginHandle};
 use crate::model::{BackendCmd, BackendEvent, CoverArt, PlaybackState, Track, TrackSource};
 use crate::netease::NeteaseClient;
-use crate::player::AudioBackend;
 
 #[inline]
 fn emit(tx: &UnboundedSender<BackendEvent>, ev: BackendEvent) {

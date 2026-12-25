@@ -866,26 +866,36 @@ checksum = "d26c52dbd32dccf2d10cac7725f8eae5296885fb5703b261f7d0a0739ec807ab"
 name = "lisc"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "crossterm",
+ "lisc-core",
+ "ratatui",
+ "tokio",
+ "unicode-width 0.2.0",
+]
+
+[[package]]
+name = "lisc-core"
+version = "0.1.0"
+dependencies = [
  "aes",
  "anyhow",
  "base64 0.22.1",
  "cbc",
  "cc",
  "chrono",
- "crossterm",
  "hex",
  "image",
  "lofty",
  "num-bigint",
  "qrcode",
  "rand 0.8.8",
- "ratatui",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
  "toml",
- "unicode-width 0.2.0",
 ]
 
 [[package]]

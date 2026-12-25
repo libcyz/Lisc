@@ -1,8 +1,47 @@
 use std::collections::HashMap;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyCode {
+    Char(char),
+    Enter,
+    Esc,
+    Tab,
+    Backspace,
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
 
-/// 所有交互命令，既可绑定快捷键也可通过 M-x 执行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyEvent {
+    pub code: KeyCode,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+impl KeyEvent {
+    pub const fn new(code: KeyCode, ctrl: bool, alt: bool) -> Self {
+        Self { code, ctrl, alt }
+    }
+
+    pub const fn plain(code: KeyCode) -> Self {
+        Self {
+            code,
+            ctrl: false,
+            alt: false,
+        }
+    }
+
+    pub const fn has_mods(&self) -> bool {
+        self.ctrl || self.alt
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandId {
     ExecuteExtendedCommand,
@@ -57,8 +96,18 @@ pub struct CommandSpec {
     pub default_keys: &'static str,
 }
 
-const fn spec(id: CommandId, name: &'static str, default_keys: &'static str, doc: &'static str) -> CommandSpec {
-    CommandSpec { id, name, doc, default_keys }
+const fn spec(
+    id: CommandId,
+    name: &'static str,
+    default_keys: &'static str,
+    doc: &'static str,
+) -> CommandSpec {
+    CommandSpec {
+        id,
+        name,
+        doc,
+        default_keys,
+    }
 }
 
 pub const COMMANDS: &[CommandSpec] = &[
@@ -103,7 +152,7 @@ pub fn command_by_name(name: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|c| c.name == q)
 }
 
-/// 按精确匹配 > 前缀 > 子串 > 子序列 > 文档命中的优先级过滤 M-x 命令。
+/* Rank: exact > prefix > substring > subsequence > doc match. */
 pub fn filter_commands(query: &str) -> Vec<&'static CommandSpec> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -146,15 +195,17 @@ pub struct KeyStroke {
 
 impl KeyStroke {
     pub fn from_event(ev: KeyEvent) -> Self {
-        let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = ev.modifiers.contains(KeyModifiers::ALT);
         let code = match ev.code {
-            KeyCode::Char(c) if ctrl || (alt && c.is_ascii_alphabetic()) => {
+            KeyCode::Char(c) if ev.ctrl || (ev.alt && c.is_ascii_alphabetic()) => {
                 KeyCode::Char(c.to_ascii_lowercase())
             }
             other => other,
         };
-        Self { code, ctrl, alt }
+        Self {
+            code,
+            ctrl: ev.ctrl,
+            alt: ev.alt,
+        }
     }
 
     pub fn format_emacs(&self) -> String {
@@ -180,7 +231,6 @@ impl KeyStroke {
             KeyCode::PageDown => s.push_str("<next>"),
             KeyCode::Home => s.push_str("<home>"),
             KeyCode::End => s.push_str("<end>"),
-            _ => s.push('?'),
         }
         s
     }
@@ -204,6 +254,7 @@ impl KeyStroke {
             "RET" | "Enter" => KeyCode::Enter,
             "ESC" | "Esc" => KeyCode::Esc,
             "TAB" | "Tab" => KeyCode::Tab,
+            "DEL" | "Backspace" => KeyCode::Backspace,
             "<up>" | "Up" => KeyCode::Up,
             "<down>" | "Down" => KeyCode::Down,
             "<left>" | "Left" => KeyCode::Left,
@@ -238,6 +289,62 @@ pub enum KeyLookup {
     Unbound(String),
 }
 
+const DEFAULT_BINDINGS: &[(&str, CommandId)] = &[
+    ("M-x", CommandId::ExecuteExtendedCommand),
+    ("ESC x", CommandId::ExecuteExtendedCommand),
+    ("ESC n", CommandId::NextTrack),
+    ("ESC p", CommandId::PreviousTrack),
+    ("ESC v", CommandId::ScrollUpPage),
+    ("ESC <", CommandId::BeginningOfBuffer),
+    ("ESC >", CommandId::EndOfBuffer),
+    ("C-g", CommandId::KeyboardQuit),
+    ("C-h", CommandId::ShowHelp),
+    ("C-c", CommandId::Quit),
+    ("C-x C-c", CommandId::Quit),
+    ("C-n", CommandId::NextLine),
+    ("<down>", CommandId::NextLine),
+    ("C-p", CommandId::PreviousLine),
+    ("<up>", CommandId::PreviousLine),
+    ("C-v", CommandId::ScrollDownPage),
+    ("<next>", CommandId::ScrollDownPage),
+    ("M-v", CommandId::ScrollUpPage),
+    ("<prior>", CommandId::ScrollUpPage),
+    ("M-<", CommandId::BeginningOfBuffer),
+    ("<home>", CommandId::BeginningOfBuffer),
+    ("M->", CommandId::EndOfBuffer),
+    ("<end>", CommandId::EndOfBuffer),
+    ("RET", CommandId::ActivateItem),
+    ("C-s", CommandId::FilterBuffer),
+    ("C-x b", CommandId::SwitchBuffer),
+    ("C-x k", CommandId::PreviousBuffer),
+    ("SPC", CommandId::TogglePlay),
+    ("M-n", CommandId::NextTrack),
+    ("M-p", CommandId::PreviousTrack),
+    ("C-f", CommandId::SeekForward),
+    ("<right>", CommandId::SeekForward),
+    ("M-f", CommandId::SeekForward),
+    ("C-b", CommandId::SeekBackward),
+    ("<left>", CommandId::SeekBackward),
+    ("M-b", CommandId::SeekBackward),
+    ("M-=", CommandId::VolumeUp),
+    ("+", CommandId::VolumeUp),
+    ("M--", CommandId::VolumeDown),
+    ("-", CommandId::VolumeDown),
+    ("m", CommandId::CyclePlayMode),
+    ("M-m", CommandId::CyclePlayMode),
+    ("M-a", CommandId::AppendToQueue),
+    ("v", CommandId::ShowAlbum),
+    ("C-x h", CommandId::GoHome),
+    ("C-x v", CommandId::ShowAlbum),
+    ("C-x r", CommandId::ShowRecent),
+    ("C-x C-f", CommandId::OpenLocalDir),
+    ("C-x s", CommandId::SearchNetease),
+    ("C-x l", CommandId::WebQrLogin),
+    ("C-x q", CommandId::ShowQueue),
+    ("C-x p", CommandId::ShowPlaylists),
+    ("C-x d", CommandId::ShowDailyRecommend),
+];
+
 pub struct EmacsKeymap {
     bindings: HashMap<Vec<KeyStroke>, CommandId>,
     pending: Vec<KeyStroke>,
@@ -246,63 +353,7 @@ pub struct EmacsKeymap {
 impl EmacsKeymap {
     pub fn with_overrides(overrides: &HashMap<String, String>) -> Self {
         let mut bindings = HashMap::new();
-        let defaults: &[(&str, CommandId)] = &[
-            ("M-x", CommandId::ExecuteExtendedCommand),
-            ("ESC x", CommandId::ExecuteExtendedCommand),
-            ("ESC n", CommandId::NextTrack),
-            ("ESC p", CommandId::PreviousTrack),
-            ("ESC v", CommandId::ScrollUpPage),
-            ("ESC <", CommandId::BeginningOfBuffer),
-            ("ESC >", CommandId::EndOfBuffer),
-            ("C-g", CommandId::KeyboardQuit),
-            ("C-h", CommandId::ShowHelp),
-            ("C-c", CommandId::Quit),
-            ("C-x C-c", CommandId::Quit),
-            ("C-n", CommandId::NextLine),
-            ("<down>", CommandId::NextLine),
-            ("C-p", CommandId::PreviousLine),
-            ("<up>", CommandId::PreviousLine),
-            ("C-v", CommandId::ScrollDownPage),
-            ("<next>", CommandId::ScrollDownPage),
-            ("M-v", CommandId::ScrollUpPage),
-            ("<prior>", CommandId::ScrollUpPage),
-            ("M-<", CommandId::BeginningOfBuffer),
-            ("<home>", CommandId::BeginningOfBuffer),
-            ("M->", CommandId::EndOfBuffer),
-            ("<end>", CommandId::EndOfBuffer),
-            ("RET", CommandId::ActivateItem),
-            ("C-s", CommandId::FilterBuffer),
-            ("C-x b", CommandId::SwitchBuffer),
-            ("C-x k", CommandId::PreviousBuffer),
-            ("SPC", CommandId::TogglePlay),
-            ("M-n", CommandId::NextTrack),
-            ("M-p", CommandId::PreviousTrack),
-            ("C-f", CommandId::SeekForward),
-            ("<right>", CommandId::SeekForward),
-            ("M-f", CommandId::SeekForward),
-            ("C-b", CommandId::SeekBackward),
-            ("<left>", CommandId::SeekBackward),
-            ("M-b", CommandId::SeekBackward),
-            ("M-=", CommandId::VolumeUp),
-            ("+", CommandId::VolumeUp),
-            ("M--", CommandId::VolumeDown),
-            ("-", CommandId::VolumeDown),
-            ("m", CommandId::CyclePlayMode),
-            ("M-m", CommandId::CyclePlayMode),
-            ("M-a", CommandId::AppendToQueue),
-            ("v", CommandId::ShowAlbum),
-            ("C-x h", CommandId::GoHome),
-            ("C-x v", CommandId::ShowAlbum),
-            ("C-x r", CommandId::ShowRecent),
-            ("C-x C-f", CommandId::OpenLocalDir),
-            ("C-x s", CommandId::SearchNetease),
-            ("C-x l", CommandId::WebQrLogin),
-            ("C-x q", CommandId::ShowQueue),
-            ("C-x p", CommandId::ShowPlaylists),
-            ("C-x d", CommandId::ShowDailyRecommend),
-        ];
-
-        for &(chord, cmd) in defaults {
+        for &(chord, cmd) in DEFAULT_BINDINGS {
             if let Some(seq) = parse_chord(chord) {
                 bindings.insert(seq, cmd);
             }
@@ -312,7 +363,10 @@ impl EmacsKeymap {
                 bindings.insert(seq, spec.id);
             }
         }
-        Self { bindings, pending: Vec::new() }
+        Self {
+            bindings,
+            pending: Vec::new(),
+        }
     }
 
     pub fn pending_display(&self) -> Option<String> {
@@ -323,14 +377,17 @@ impl EmacsKeymap {
     }
 
     fn format_pending(&self) -> String {
-        self.pending.iter().map(KeyStroke::format_emacs).collect::<Vec<_>>().join(" ")
+        self.pending
+            .iter()
+            .map(KeyStroke::format_emacs)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     pub fn clear_pending(&mut self) {
         self.pending.clear();
     }
 
-    /// 喂入单个按键，支持多键前缀状态机与 C-g 立即取消。
     pub fn feed(&mut self, ev: KeyEvent) -> KeyLookup {
         let stroke = KeyStroke::from_event(ev);
         if stroke.ctrl && stroke.code == KeyCode::Char('g') {
@@ -343,7 +400,11 @@ impl EmacsKeymap {
             self.pending.clear();
             return KeyLookup::Matched(cmd);
         }
-        if self.bindings.keys().any(|seq| seq.len() > self.pending.len() && seq.starts_with(&self.pending)) {
+        if self
+            .bindings
+            .keys()
+            .any(|seq| seq.len() > self.pending.len() && seq.starts_with(&self.pending))
+        {
             return KeyLookup::Prefix(self.pending_display().unwrap_or_default());
         }
 
@@ -357,20 +418,37 @@ impl EmacsKeymap {
 mod tests {
     use super::*;
 
-    fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
-        KeyEvent::new(code, mods)
-    }
-
     #[test]
     fn test_emacs_chords_and_cancel() {
         let mut km = EmacsKeymap::with_overrides(&HashMap::new());
-        assert_eq!(km.feed(key(KeyCode::Char('x'), KeyModifiers::ALT)), KeyLookup::Matched(CommandId::ExecuteExtendedCommand));
-        assert_eq!(km.feed(key(KeyCode::Esc, KeyModifiers::NONE)), KeyLookup::Prefix("ESC-".to_string()));
-        assert_eq!(km.feed(key(KeyCode::Char('x'), KeyModifiers::NONE)), KeyLookup::Matched(CommandId::ExecuteExtendedCommand));
-        assert_eq!(km.feed(key(KeyCode::Char('x'), KeyModifiers::CONTROL)), KeyLookup::Prefix("C-x-".to_string()));
-        assert_eq!(km.feed(key(KeyCode::Char('c'), KeyModifiers::CONTROL)), KeyLookup::Matched(CommandId::Quit));
-        assert_eq!(km.feed(key(KeyCode::Char('x'), KeyModifiers::CONTROL)), KeyLookup::Prefix("C-x-".to_string()));
-        assert_eq!(km.feed(key(KeyCode::Char('g'), KeyModifiers::CONTROL)), KeyLookup::Matched(CommandId::KeyboardQuit));
+        assert_eq!(
+            km.feed(KeyEvent::new(KeyCode::Char('x'), false, true)),
+            KeyLookup::Matched(CommandId::ExecuteExtendedCommand)
+        );
+        assert_eq!(
+            km.feed(KeyEvent::plain(KeyCode::Esc)),
+            KeyLookup::Prefix("ESC-".to_string())
+        );
+        assert_eq!(
+            km.feed(KeyEvent::plain(KeyCode::Char('x'))),
+            KeyLookup::Matched(CommandId::ExecuteExtendedCommand)
+        );
+        assert_eq!(
+            km.feed(KeyEvent::new(KeyCode::Char('x'), true, false)),
+            KeyLookup::Prefix("C-x-".to_string())
+        );
+        assert_eq!(
+            km.feed(KeyEvent::new(KeyCode::Char('c'), true, false)),
+            KeyLookup::Matched(CommandId::Quit)
+        );
+        assert_eq!(
+            km.feed(KeyEvent::new(KeyCode::Char('x'), true, false)),
+            KeyLookup::Prefix("C-x-".to_string())
+        );
+        assert_eq!(
+            km.feed(KeyEvent::new(KeyCode::Char('g'), true, false)),
+            KeyLookup::Matched(CommandId::KeyboardQuit)
+        );
         assert!(km.pending_display().is_none());
     }
 
@@ -379,8 +457,14 @@ mod tests {
         let mut overrides = HashMap::new();
         overrides.insert("C-x m".to_string(), "play-mode".to_string());
         let mut km = EmacsKeymap::with_overrides(&overrides);
-        assert_eq!(km.feed(key(KeyCode::Char('x'), KeyModifiers::CONTROL)), KeyLookup::Prefix("C-x-".to_string()));
-        assert_eq!(km.feed(key(KeyCode::Char('m'), KeyModifiers::NONE)), KeyLookup::Matched(CommandId::CyclePlayMode));
+        assert_eq!(
+            km.feed(KeyEvent::new(KeyCode::Char('x'), true, false)),
+            KeyLookup::Prefix("C-x-".to_string())
+        );
+        assert_eq!(
+            km.feed(KeyEvent::plain(KeyCode::Char('m'))),
+            KeyLookup::Matched(CommandId::CyclePlayMode)
+        );
         assert!(filter_commands("lgn").iter().any(|c| c.id == CommandId::WebQrLogin));
     }
 }

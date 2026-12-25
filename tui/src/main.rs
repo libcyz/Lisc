@@ -1,25 +1,16 @@
-mod avatar;
-mod config;
-mod keymap;
-mod local;
-mod log;
-mod login_web;
-mod lyric;
-mod model;
-mod netease;
-mod player;
-mod stats;
-mod ui;
-mod visualizer;
-mod worker;
+mod album;
+mod home;
+mod kitty;
+mod list;
+mod view;
 
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode as CtKey, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -28,17 +19,19 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc;
 
-use crate::config::AppConfig;
-use crate::model::{BackendCmd, PlaybackState, Quality};
-use crate::netease::NeteaseClient;
-use crate::player::{AudioBackend, NativePlayer};
-use crate::ui::{App, BufferKind};
-use crate::visualizer::{PcmRing, SharedPcm};
+use lisc_core::app::{App, BufferKind};
+use lisc_core::audio::{probe_memory_audio, synthesize_test_wav, AudioBackend, AudioEngine};
+use lisc_core::config::{expand_tilde, AppConfig};
+use lisc_core::keymap::{KeyCode, KeyEvent};
+use lisc_core::model::{BackendCmd, BackendEvent, PlaybackState, Quality, TrackSource};
+use lisc_core::netease::NeteaseClient;
+use lisc_core::pcm::{PcmRing, SharedPcm};
+use lisc_core::worker;
+
+use crate::view::TuiState;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-
-    // 仅开启 2 个后台工作线程处理网络、本地扫描与音频控制，控制内存占用
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -54,15 +47,14 @@ fn main() -> Result<()> {
 
     let mut config = AppConfig::load();
     if let Some(arg_path) = args.get(1).filter(|a| !a.starts_with('-')) {
-        let p = config::expand_tilde(&PathBuf::from(arg_path));
-        config.local_music_dirs.insert(0, p);
+        config.local_music_dirs.insert(0, expand_tilde(&PathBuf::from(arg_path)));
     }
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
 
-    let shared_pcm: SharedPcm = Arc::new(std::sync::Mutex::new(PcmRing::new()));
-    let player = Arc::new(NativePlayer::new(
+    let shared_pcm: SharedPcm = Arc::new(Mutex::new(PcmRing::new()));
+    let player = Arc::new(AudioEngine::new(
         config.volume,
         event_tx.clone(),
         Some(Arc::clone(&shared_pcm)),
@@ -80,24 +72,49 @@ fn main() -> Result<()> {
     ui_result
 }
 
-/// UI 主线程事件循环，只负责渲染与键盘响应，不执行任何网络或解码阻塞操作。
+fn translate_key(ev: crossterm::event::KeyEvent) -> Option<KeyEvent> {
+    let code = match ev.code {
+        CtKey::Char(c) => KeyCode::Char(c),
+        CtKey::Enter => KeyCode::Enter,
+        CtKey::Esc => KeyCode::Esc,
+        CtKey::Tab => KeyCode::Tab,
+        CtKey::Backspace => KeyCode::Backspace,
+        CtKey::Up => KeyCode::Up,
+        CtKey::Down => KeyCode::Down,
+        CtKey::Left => KeyCode::Left,
+        CtKey::Right => KeyCode::Right,
+        CtKey::PageUp => KeyCode::PageUp,
+        CtKey::PageDown => KeyCode::PageDown,
+        CtKey::Home => KeyCode::Home,
+        CtKey::End => KeyCode::End,
+        _ => return None,
+    };
+    Some(KeyEvent::new(
+        code,
+        ev.modifiers.contains(KeyModifiers::CONTROL),
+        ev.modifiers.contains(KeyModifiers::ALT),
+    ))
+}
+
 fn run_tui(
     config: &AppConfig,
     cmd_tx: mpsc::UnboundedSender<BackendCmd>,
-    event_rx: &mut mpsc::UnboundedReceiver<model::BackendEvent>,
+    event_rx: &mut mpsc::UnboundedReceiver<BackendEvent>,
     shared_pcm: SharedPcm,
 ) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
     let mut app = App::new_with_pcm(config, cmd_tx, shared_pcm);
+    let mut tui = TuiState::new();
     let mut needs_redraw = true;
-    const VIZ_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
-    let mut last_viz_tick = Instant::now();
-    let mut next_viz_tick = last_viz_tick + VIZ_FRAME_INTERVAL;
+
+    /* Exact 60.0 Hz fixed-phase pacing avoids 16ms (62.5 Hz) beat jitter on 60 Hz panels. */
+    const FRAME_STEP: Duration = Duration::from_nanos(16_666_667);
+    let mut last_tick = Instant::now();
+    let mut next_tick = last_tick + FRAME_STEP;
 
     let loop_res = (|| -> Result<()> {
         while !app.should_quit {
@@ -105,77 +122,78 @@ fn run_tui(
                 app.handle_backend_event(ev);
                 needs_redraw = true;
             }
-
             if app.tick_timers() {
                 needs_redraw = true;
             }
 
-            // 仅在播放模式页面按精确 60 Hz 固定相位推进可视化，避免 16ms(62.5Hz) 与 60Hz 屏幕拍频掉帧
             let viz_active = app.active_buffer == BufferKind::Album
-                && (app.playback_state == PlaybackState::Playing || app.musializer.has_motion());
+                && (app.playback_state == PlaybackState::Playing || app.viz.has_motion());
             if viz_active {
                 let now = Instant::now();
-                if now + Duration::from_micros(400) >= next_viz_tick {
-                    let dt = now.saturating_duration_since(last_viz_tick).as_secs_f32();
-                    app.musializer
-                        .update(dt, app.playback_state == PlaybackState::Playing);
+                if now + Duration::from_micros(400) >= next_tick {
+                    let dt = now.saturating_duration_since(last_tick).as_secs_f32();
+                    app.viz.update(dt, app.playback_state == PlaybackState::Playing);
+                    tui.viz.mark_dirty();
                     needs_redraw = true;
-                    last_viz_tick = now;
-                    next_viz_tick += VIZ_FRAME_INTERVAL;
-                    if next_viz_tick + VIZ_FRAME_INTERVAL < now {
-                        next_viz_tick = now + VIZ_FRAME_INTERVAL;
+                    last_tick = now;
+                    next_tick += FRAME_STEP;
+                    if next_tick + FRAME_STEP < now {
+                        next_tick = now + FRAME_STEP;
                     }
                 }
             } else {
                 let now = Instant::now();
-                last_viz_tick = now;
-                next_viz_tick = now + VIZ_FRAME_INTERVAL;
+                last_tick = now;
+                next_tick = now + FRAME_STEP;
             }
 
             if needs_redraw {
-                terminal.draw(|f| ui::render(f, &mut app))?;
-                let viz_rect = app.kitty_viz_rect;
-                app.musializer.sync_kitty(terminal.backend_mut(), viz_rect);
-                let desired = app.kitty_placement;
-                app.avatar.sync_kitty(terminal.backend_mut(), desired);
+                tui.sync_from_app(&app);
+                terminal.draw(|f| view::render(f, &app, &mut tui))?;
+                tui.viz
+                    .sync_kitty(terminal.backend_mut(), &mut app.viz, tui.kitty_viz_rect);
+                tui.avatar
+                    .sync_kitty(terminal.backend_mut(), tui.kitty_placement);
                 needs_redraw = false;
             }
 
-            let poll_timeout = if viz_active {
-                next_viz_tick.saturating_duration_since(Instant::now())
+            let timeout = if viz_active {
+                next_tick.saturating_duration_since(Instant::now())
             } else if app.playback_state == PlaybackState::Playing {
                 Duration::from_millis(120)
             } else {
                 Duration::from_millis(250)
             };
 
-            if event::poll(poll_timeout)? {
+            if event::poll(timeout)? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
-                        app.handle_key_event(key);
-                        needs_redraw = true;
+                        if let Some(ev) = translate_key(key) {
+                            app.handle_key_event(ev);
+                            needs_redraw = true;
+                        }
                     }
                     Event::Resize(_, _) => {
-                        // 合并拖拽窗口期间的连续 Resize 事件，减少无效重绘
                         while event::poll(Duration::from_millis(15))? {
                             match event::read()? {
                                 Event::Resize(_, _) => continue,
                                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                                    app.handle_key_event(key);
+                                    if let Some(ev) = translate_key(key) {
+                                        app.handle_key_event(ev);
+                                    }
                                     break;
                                 }
                                 _ => break,
                             }
                         }
-                        app.avatar.invalidate_placement();
-                        app.musializer.invalidate_kitty();
+                        tui.avatar.invalidate_placement();
+                        tui.viz.invalidate_kitty();
                         needs_redraw = true;
                     }
                     _ => {}
                 }
             } else if viz_active {
-                // crossterm::event::poll 会向下截断不足 1ms 的等待，补齐尾数避免忙等与帧抖动
-                let rem = next_viz_tick.saturating_duration_since(Instant::now());
+                let rem = next_tick.saturating_duration_since(Instant::now());
                 if rem > Duration::from_micros(400) && rem <= Duration::from_millis(1) {
                     std::thread::sleep(rem);
                 }
@@ -185,8 +203,8 @@ fn run_tui(
     })();
 
     app.save_stats();
-    app.musializer.cleanup_kitty(terminal.backend_mut());
-    app.avatar.cleanup_kitty(terminal.backend_mut());
+    tui.viz.cleanup_kitty(terminal.backend_mut());
+    tui.avatar.cleanup_kitty(terminal.backend_mut());
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
@@ -205,7 +223,6 @@ fn print_cli_help() {
     );
 }
 
-/// 非交互式自检，用于验证网易云登录态、接口连通性与原生 C 音频后端。
 async fn run_probe() -> Result<()> {
     let cfg = AppConfig::load();
     let cookie_path = cfg.resolved_cookie_path();
@@ -222,7 +239,7 @@ async fn run_probe() -> Result<()> {
                         if let Ok(tracks) = client.playlist_tracks(first.id).await {
                             println!("  OK: First playlist '{}' has {} tracks", first.name, tracks.len());
                             if let Some(t) = tracks.first() {
-                                if let model::TrackSource::Netease(id) = t.source {
+                                if let TrackSource::Netease(id) = t.source {
                                     match client.song_url(id, Quality::Higher).await {
                                         Ok(res) => println!(
                                             "  OK: Resolved URL for '{}' ({} chars, spec={})",
@@ -262,24 +279,24 @@ async fn run_probe() -> Result<()> {
     }
 
     println!("[4/5] Testing native C audio engine (miniaudio)...");
-    let wav = player::native::synthesize_test_wav(44100, 0.1, 440.0);
-    let info = player::native::probe_memory_audio(wav, "wav")?;
+    let wav = synthesize_test_wav(44100, 0.1, 440.0);
+    let info = probe_memory_audio(&wav, "wav")?;
     println!(
         "  OK: C decoder verified ({} Hz, {} ch, {} frames)",
-        info.sample_rate, info.channels, info.frames
+        info.rate, info.channels, info.frames
     );
     let (tx, _rx) = mpsc::unbounded_channel();
-    let native = NativePlayer::new(cfg.volume, tx, None)?;
-    match native.prepare() {
+    let engine = AudioEngine::new(cfg.volume, tx, None)?;
+    match engine.prepare() {
         Ok(backend) => {
             println!("  OK: audio device opened via {backend}");
-            native.set_volume(50).await?;
-            native.shutdown().await;
+            engine.set_volume(50).await?;
+            engine.shutdown().await;
             println!("  OK: native C engine shut down cleanly");
         }
         Err(e) => {
             println!("  WARN: audio device open failed (headless environment?): {e}");
-            native.shutdown().await;
+            engine.shutdown().await;
         }
     }
 

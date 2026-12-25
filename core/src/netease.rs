@@ -1,6 +1,3 @@
-pub mod cookie;
-pub mod crypto;
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,9 +6,9 @@ use anyhow::{anyhow, Context, Result};
 use reqwest::header::{HeaderMap, HeaderValue, COOKIE, ORIGIN, REFERER, USER_AGENT};
 use serde_json::{json, Value};
 
+use crate::cookie::CookieStore;
+use crate::crypto::{generate_chain_id, generate_sdevice_id, weapi_encrypt};
 use crate::model::{Playlist, Quality, Track, TrackSource, UserProfile};
-use cookie::CookieStore;
-use crypto::{generate_chain_id, generate_sdevice_id, weapi_encrypt};
 
 const PC_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 

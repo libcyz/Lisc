@@ -1,4 +1,8 @@
-use super::dsp::FFT_SIZE;
+use std::sync::{Arc, Mutex};
+
+use crate::viz::FFT_SIZE;
+
+pub type SharedPcm = Arc<Mutex<PcmRing>>;
 
 /// 双倍 FFT 窗口容量的环形 PCM 缓冲：吸收声卡突发回调，支持 60 FPS 匀速滑动读取。
 const RING_CAP: usize = FFT_SIZE * 2;
