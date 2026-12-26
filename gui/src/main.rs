@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod draw;
 mod gpu;
 mod text;
@@ -154,8 +156,9 @@ fn run_gui(
     event_rx: &mut mpsc::UnboundedReceiver<BackendEvent>,
     shared_pcm: SharedPcm,
 ) -> Result<()> {
+    gpu::ensure_linux_desktop_icon();
     unsafe {
-        SDL_SetAppMetadata(c"Lisc".as_ptr(), c"0.2.0".as_ptr(), c"lisc-gui".as_ptr());
+        SDL_SetAppMetadata(c"Lisc".as_ptr(), c"0.2.1".as_ptr(), c"lisc-gui".as_ptr());
     }
     if !unsafe { SDL_Init(SDL_INIT_VIDEO) } {
         return Err(anyhow!("SDL_Init(VIDEO) failed"));
@@ -302,6 +305,7 @@ fn handle_sdl_event(
         }
         SDL_EVENT_WINDOW_RESIZED
         | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+        | SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED
         | SDL_EVENT_WINDOW_EXPOSED => {
             gui.maximized = (unsafe { SDL_GetWindowFlags(win) } & SDL_WINDOW_MAXIMIZED) != 0;
             *redraw = true;
@@ -449,7 +453,7 @@ fn print_help() {
 async fn run_probe() -> Result<()> {
     println!("[1/4] Initializing SDL3 + SDL_gpu...");
     unsafe {
-        SDL_SetAppMetadata(c"Lisc".as_ptr(), c"0.2.0".as_ptr(), c"lisc-gui".as_ptr());
+        SDL_SetAppMetadata(c"Lisc".as_ptr(), c"0.2.1".as_ptr(), c"lisc-gui".as_ptr());
     }
     if !unsafe { SDL_Init(SDL_INIT_VIDEO) } {
         return Err(anyhow!("SDL_Init(VIDEO) failed"));

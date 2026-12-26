@@ -47,13 +47,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
-            libxkbcommon-dev libwayland-dev libwayland-bin
+            libxkbcommon-dev libwayland-dev libwayland-bin libegl-dev
 
       - name: Run tests
         run: cargo test --locked --workspace
 
       - name: Build release binaries
         run: cargo build --release --locked --workspace
+
+      - name: Verify Linux Wayland backend compiled into lisc-gui
+        if: matrix.os == 'ubuntu-latest'
+        run: strings target/release/lisc-gui | grep -q '"feature":"wayland"'
 
       - name: Package (Unix tar.gz)
         if: matrix.archive_ext == 'tar.gz'
@@ -63,8 +67,15 @@ jobs:
           cp "target/release/${{ matrix.bin_name }}" "dist/${{ matrix.bin_name }}"
           cp "target/release/${{ matrix.gui_bin_name }}" "dist/${{ matrix.gui_bin_name }}"
           cp README.md dist/README.md
-          tar -czf "dist/lisc-${{ matrix.target_name }}.tar.gz" -C dist \
-            "${{ matrix.bin_name }}" "${{ matrix.gui_bin_name }}" README.md
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            cp assets/icon.png dist/lisc-gui.png
+            cp assets/lisc-gui.desktop dist/lisc-gui.desktop
+            tar -czf "dist/lisc-${{ matrix.target_name }}.tar.gz" -C dist \
+              "${{ matrix.bin_name }}" "${{ matrix.gui_bin_name }}" lisc-gui.png lisc-gui.desktop README.md
+          else
+            tar -czf "dist/lisc-${{ matrix.target_name }}.tar.gz" -C dist \
+              "${{ matrix.bin_name }}" "${{ matrix.gui_bin_name }}" README.md
+          fi
 
       - name: Package (Windows zip)
         if: matrix.archive_ext == 'zip'

@@ -102,7 +102,7 @@ fn play_mode_color(mode: PlayMode) -> [f32; 4] {
 /* Quantize scaled font px to even integers so window drag-resize doesn't thrash the glyph atlas. */
 #[inline]
 fn qpx(base: f32, s: f32) -> f32 {
-    ((base * s * 0.5).round() * 2.0).clamp(12.0, 64.0)
+    ((base * s * 0.5).round() * 2.0).clamp(12.0, 96.0)
 }
 
 pub fn render_ui(
@@ -117,8 +117,10 @@ pub fn render_ui(
 ) -> [f32; 4] {
     canvas.clear();
     let title_s = dpi.clamp(1.0, 3.0);
-    /* Scale content typography and spacing smoothly with physical window dimensions. */
-    let s = (w / 1060.0).min(h / 590.0).clamp(0.85, 2.5);
+    /* Derive content scale from logical window size * pixel density for consistent HiDPI typography. */
+    let lw = (w / title_s).max(1.0);
+    let lh = (h / title_s).max(1.0);
+    let s = title_s * (lw / 1060.0).min(lh / 590.0).clamp(0.85, 1.45);
     let border_t = if gui.maximized { 0.0 } else { (1.0 * title_s).round().max(1.0) };
     let is_album = app.active_buffer == BufferKind::Album;
     let bg_col = if is_album { ALBUM_BG } else { PURE_BLACK };

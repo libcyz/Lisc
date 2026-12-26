@@ -598,6 +598,45 @@ fn upload_png_texture(dev: *mut SDL_GPUDevice, png: &[u8]) -> Result<(*mut SDL_G
     Ok((tex, w as f32 / h.max(1) as f32))
 }
 
+/// On Linux Wayland (notably GNOME Mutter, which lacks xdg_toplevel_icon_v1),
+/// the Dock/Alt-Tab icon is resolved strictly from `<app_id>.desktop` + icon file.
+/// Ensure they exist from the embedded icon so standalone release binaries display properly.
+#[cfg(target_os = "linux")]
+pub fn ensure_linux_desktop_icon() {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")));
+    let Some(data_home) = data_home else {
+        return;
+    };
+    let icon_path = data_home.join("icons/hicolor/256x256/apps/lisc-gui.png");
+    let desktop_path = data_home.join("applications/lisc-gui.desktop");
+
+    if !icon_path.exists() {
+        if let Some(p) = icon_path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let _ = std::fs::write(&icon_path, EMBEDDED_ICON_PNG);
+    }
+    if !desktop_path.exists() {
+        if let Some(p) = desktop_path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let exec = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "lisc-gui".to_string());
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Lisc\nComment=Low-memory Emacs-style NetEase Cloud Music & local audio player\nExec={exec} %F\nIcon={}\nTerminal=false\nCategories=AudioVideo;Audio;Player;\nStartupWMClass=lisc-gui\n",
+            icon_path.display()
+        );
+        let _ = std::fs::write(&desktop_path, entry);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn ensure_linux_desktop_icon() {}
+
 pub fn set_window_icon(win: *mut SDL_Window) {
     use sdl3_sys::pixels::SDL_PIXELFORMAT_RGBA32;
     use sdl3_sys::surface::{SDL_CreateSurfaceFrom, SDL_DestroySurface};

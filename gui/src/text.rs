@@ -65,7 +65,7 @@ impl FontAtlas {
     }
 
     pub fn glyph(&mut self, ch: char, px: f32) -> GlyphInfo {
-        let key_px = px.round().clamp(8.0, 72.0) as u16;
+        let key_px = px.round().clamp(8.0, 96.0) as u16;
         if let Some(&info) = self.cache.get(&(ch, key_px)) {
             return info;
         }

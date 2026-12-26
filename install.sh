@@ -119,8 +119,34 @@ main() {
 
     mkdir -p "$INSTALL_DIR"
     install -m 755 "${tmpdir}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
-
     log "Installed ${BIN_NAME} to ${INSTALL_DIR}/${BIN_NAME}"
+
+    if [ -f "${tmpdir}/lisc-gui" ]; then
+        install -m 755 "${tmpdir}/lisc-gui" "${INSTALL_DIR}/lisc-gui"
+        log "Installed lisc-gui to ${INSTALL_DIR}/lisc-gui"
+        if [ "$(uname -s)" = "Linux" ]; then
+            data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+            icon_dir="${data_home}/icons/hicolor/256x256/apps"
+            app_dir="${data_home}/applications"
+            mkdir -p "$icon_dir" "$app_dir"
+            if [ -f "${tmpdir}/lisc-gui.png" ]; then
+                install -m 644 "${tmpdir}/lisc-gui.png" "${icon_dir}/lisc-gui.png"
+            fi
+            cat > "${app_dir}/lisc-gui.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Lisc
+Comment=Low-memory Emacs-style NetEase Cloud Music & local audio player
+Exec=${INSTALL_DIR}/lisc-gui %F
+Icon=${icon_dir}/lisc-gui.png
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=lisc-gui
+EOF
+            gtk-update-icon-cache -f -t "${data_home}/icons/hicolor" 2>/dev/null || true
+            update-desktop-database "$app_dir" 2>/dev/null || true
+        fi
+    fi
     check_runtime_deps
 
     case ":${PATH}:" in

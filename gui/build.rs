@@ -36,6 +36,8 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "linux" {
         cfg.define("SDL_VULKAN", "ON")
+            .define("SDL_WAYLAND", "ON")
+            .define("SDL_WAYLAND_SHARED", "ON")
             .define("SDL_KMSDRM", "OFF")
             .define("SDL_DBUS", "OFF")
             .define("SDL_IBUS", "OFF")
